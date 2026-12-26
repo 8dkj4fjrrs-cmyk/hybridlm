@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hybridlm"
+version = "0.1.0"
+description = "Shared training code and evaluation suite for comparing recurrent, hybrid and selective-attention language models"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.5", "numpy"]
+
+[project.optional-dependencies]
+# tokenizers 1.0 dropped BPE training, so stay on 0.x
+data = ["datasets>=3", "tokenizers>=0.21,<1.0"]
+# CUDA only: Triton kernels for Gated DeltaNet, RWKV-7 and NSA
+gpu = ["flash-linear-attention>=0.6.2", "einops"]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["hybridlm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::UserWarning"]
