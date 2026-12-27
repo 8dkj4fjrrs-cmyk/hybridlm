@@ -67,6 +67,8 @@ class TrainConfig:
     # with loader "lanes": carry each lane's recurrent state (detached) into its next window.
     # False is the E4-c control: same lanes and resets, state zeroed at every window start.
     carry_state: bool = True
+    # with loader "lanes": also evaluate on validation lanes over this many windows (0 = off)
+    eval_lane_windows: int = 0
 
 
 def pick_device(name):
@@ -137,6 +139,51 @@ def evaluate(model, tc, data_dir, device, amp):
             res[f"val_loss_{name}"] = sum(losses) / len(losses)
     model.train()
     return res
+
+
+@torch.no_grad()
+def evaluate_lanes(model, data_dir, mix, seq_len, batch_size, n_windows, device, carry=True, banks=True,
+                   seed=0, amp=None):
+    """PM-1 / PM-2 validation: the val split read as document lanes (fresh lanes, never the
+    training ones), n_windows consecutive windows. carry=False zeroes the state at every
+    window (E4-c / E5-c style). Loss is reported overall and by the token's offset within
+    its document, in multiples of the window T: [0, T), [T, 2T), [2T, 4T), [4T, 8T), 8T and
+    up, and "later" (offset >= T), where only carried memory can help."""
+    import torch.nn.functional as F
+
+    was = model.training
+    model.eval()
+    loader = LaneLoader(data_dir, "val", mix, seq_len, batch_size, 1, seed=seed)
+    st = model.new_state(banks=banks)
+    offset = torch.full((batch_size,), -1, dtype=torch.long)
+    T = seq_len
+    buckets = {"all": (0, None), "later": (T, None), "0_1T": (0, T), "1T_2T": (T, 2 * T), "2T_4T": (2 * T, 4 * T),
+               "4T_8T": (4 * T, 8 * T), "8T_up": (8 * T, None)}
+    sums = {k: [0.0, 0] for k in buckets}
+    amp = amp or torch.autocast("cpu", enabled=False)
+    for w in range(n_windows):
+        b = loader.get(w)
+        if not carry:
+            st = model.new_state(banks=banks)
+        with amp:
+            o = model(b["x"].to(device), state=st, resets=b["resets"].to(device), doc_ids=b["doc_ids"].to(device))
+        nll = F.cross_entropy(o["logits"].float().flatten(0, 1), b["y"].to(device).flatten(), reduction="none")
+        nll = nll.view(batch_size, seq_len).cpu()
+        r = b["resets"]
+        off = torch.empty(batch_size, seq_len, dtype=torch.long)
+        cur = offset.clone()  # offset of the previous token (-1 before the first window)
+        for t in range(seq_len):  # each token's offset within its document
+            cur = torch.where(r[:, t], torch.zeros_like(cur), cur + 1)
+            off[:, t] = cur
+        offset = cur
+        for name, (lo, hi) in buckets.items():
+            sel = (off >= lo) & ((off < hi) if hi is not None else True)
+            sums[name][0] += nll[sel].sum().item()
+            sums[name][1] += int(sel.sum())
+        st = model.detach_state(st)
+    model.train(was)
+    return {f"loss_{k}": (v[0] / v[1] if v[1] else None) for k, v in sums.items()} | \
+           {f"tokens_{k}": v[1] for k, v in sums.items()}
 
 
 def train(tc: TrainConfig):
@@ -291,6 +338,10 @@ def train(tc: TrainConfig):
                     res[f"len{L}_exact"], res[f"len{L}_token_acc"] = r["exact"], r["token_acc"]
             else:
                 res = evaluate(model, tc, tc.data, device, amp)
+                if lanes and tc.eval_lane_windows:
+                    res["lanes"] = evaluate_lanes(model, tc.data, tc.mix, tc.seq_len, tc.batch_size,
+                                                  tc.eval_lane_windows, device, carry=tc.carry_state,
+                                                  seed=tc.seed, amp=amp)
             log.log(step=step, eval=res)
             print(f"eval step {step}: {res}", flush=True)
         if step % tc.ckpt_every == 0 or step == total:

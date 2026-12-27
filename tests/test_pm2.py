@@ -441,3 +441,34 @@ def test_staleness_measurement():
     later = memory.staleness(m, st)
     worst = min(r["k_cos"] for L in later.values() for r in L.values())
     assert worst < 0.9999  # after updates, stored keys differ from what the weights now compute
+
+
+# ---------------------------------------------------------------- evaluation paths for E4 / E5
+def test_windowed_recall_scoring():
+    from hybridlm.evals.text_recall import score_item
+
+    torch.manual_seed(0)
+    a0 = HybridLM(make_config("A0", "tiny")).eval()
+    g = torch.Generator().manual_seed(1)
+    item = {"prompt": torch.randint(3, 500, (70,), generator=g).tolist(), "answer": [5, 6, 7]}
+    # A0 is recurrent only, so carrying the state across windows equals one long pass
+    assert score_item(a0, item, "cpu", window=16) == score_item(a0, item, "cpu")
+    m = _model(bank_scope="session")
+    for kw in ({}, {"banks": False}, {"carry": False}):
+        acc, exact = score_item(m, item, "cpu", window=16, **kw)
+        assert 0 <= acc <= 1 and isinstance(exact, bool)
+
+
+def test_lane_validation_loss(tmp_path):
+    from hybridlm.train import evaluate_lanes
+
+    data = _write_data(tmp_path / "d", n_docs=(60, 40))
+    m = _model()
+    r = evaluate_lanes(m, data, {"text": 0.5, "code": 0.5}, 32, 2, 6, "cpu")
+    assert r["tokens_all"] == 6 * 2 * 32 and r["tokens_later"] > 0
+    assert r["tokens_0_1T"] + r["tokens_later"] == r["tokens_all"]
+    assert r["tokens_1T_2T"] + r["tokens_2T_4T"] + r["tokens_4T_8T"] + r["tokens_8T_up"] == r["tokens_later"]
+    no_bank = evaluate_lanes(m, data, {"text": 0.5, "code": 0.5}, 32, 2, 6, "cpu", banks=False)
+    reset = evaluate_lanes(m, data, {"text": 0.5, "code": 0.5}, 32, 2, 6, "cpu", carry=False)
+    assert r["loss_later"] != no_bank["loss_later"]  # the bank is read
+    assert r["loss_later"] != reset["loss_later"]

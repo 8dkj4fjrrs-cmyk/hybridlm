@@ -129,8 +129,10 @@ class HybridLM(nn.Module):
     # The state is a list with one dict per block (S and the conv tails) for recurrent blocks
     # and None for the rest; attention layers never carry anything across windows.
     # PM-2 adds a bank (memory.py) in the entry of every C2 layer when bank_size > 0.
-    def new_state(self):
-        return [dict() if (b.kind in RECURRENT or self.has_bank(i)) else None for i, b in enumerate(self.blocks)]
+    def new_state(self, banks: bool = True):
+        """banks=False: carry recurrent state only (the PM-2 ablation "bank disabled")."""
+        return [dict() if (b.kind in RECURRENT or (banks and self.has_bank(i))) else None
+                for i, b in enumerate(self.blocks)]
 
     @staticmethod
     def detach_state(state):

@@ -114,10 +114,27 @@ def load_items(path):
 
 
 @torch.no_grad()
-def score_item(model, item, device):
+def score_item(model, item, device, window: int = 0, carry: bool = True, banks: bool = True):
+    """Exact match and token accuracy of the answer, teacher-forced.
+
+    window > 0 (PM-1 / PM-2): the sequence is fed in consecutive windows of that many tokens,
+    as in training with document lanes. carry=True carries the state (recurrent state and,
+    with banks=True, the KV banks) from window to window; carry=False starts every window
+    from zero (the E4-c control). With window = 0 the whole sequence is one forward pass."""
     ids = torch.tensor(item["prompt"] + item["answer"], device=device)[None]
-    logits = model(ids[:, :-1])["logits"][0]
     a = len(item["answer"])
+    inp = ids[:, :-1]
+    if window and inp.shape[1] > window:
+        st = model.new_state(banks=banks)
+        keep = []
+        for s0 in range(0, inp.shape[1], window):
+            if not carry:
+                st = model.new_state(banks=banks)
+            keep.append(model(inp[:, s0:s0 + window], state=st)["logits"][0])
+            keep = keep[-2:]  # the answer lies in the last window or straddles the last two
+        logits = torch.cat(keep, 0)
+    else:
+        logits = model(inp)["logits"][0]
     pred = logits[-a:].argmax(-1)
     tgt = ids[0, -a:]
     correct = (pred == tgt).float()
@@ -132,7 +149,7 @@ GROUP_KEYS = {  # the settings each task's scores are broken down by
 }
 
 
-def score_items(model, items, max_len: int | None = None, device=None, progress=False):
+def score_items(model, items, max_len: int | None = None, device=None, progress=False, **window_kw):
     """Returns {group: {"exact": .., "token_acc": .., "n": ..}} with groups by task and setting."""
     device = device or next(model.parameters()).device
     was = model.training
@@ -141,7 +158,7 @@ def score_items(model, items, max_len: int | None = None, device=None, progress=
     for i, it in enumerate(items):
         if max_len and len(it["prompt"]) + len(it["answer"]) > max_len:
             continue
-        t, e = score_item(model, it, device)
+        t, e = score_item(model, it, device, **window_kw)
         key = "/".join(f"{k}={it[k]}" for k in GROUP_KEYS.get(it["task"], ()) if k in it)
         acc[f"{it['task']}/{key}"].append((t, e))
         acc[it["task"]].append((t, e))

@@ -63,12 +63,18 @@ def main():
     p.add_argument("--contexts", default="4096,16384,65536", help="efficiency contexts")
     p.add_argument("--synthetic-task", default="mqar")
     p.add_argument("--synthetic-lens", default="256,1024")
+    p.add_argument("--window", type=int, default=0,
+                   help="PM-1/PM-2: score recall items in consecutive windows of this many tokens")
+    p.add_argument("--no-carry", action="store_true", help="with --window: zero the state at every window")
+    p.add_argument("--no-bank", action="store_true", help="with --window: carry recurrent state but no KV bank")
+    p.add_argument("--lane-windows", type=int, default=0,
+                   help="also report validation loss on document lanes over this many windows")
     a = p.parse_args()
 
     device = pick_device(a.device)
     model = load_model(a.ckpt, device)
     suites = a.suites.split(",")
-    res = {"ckpt": a.ckpt, "layout": model.cfg.layout, "params": model.num_params(), "device": str(device)}
+    res = {"window": a.window, "carry": not a.no_carry, "bank": not a.no_bank, "ckpt": a.ckpt, "layout": model.cfg.layout, "params": model.num_params(), "device": str(device)}
     amp = torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else torch.autocast("cpu", enabled=False)
 
     with amp:
@@ -80,8 +86,14 @@ def main():
                 items = load_items(Path(a.data) / "evals" / fname)
                 if a.limit:
                     items = items[: a.limit]
-                res[s] = score_items(model, items, max_len=a.max_len, device=device)
+                res[s] = score_items(model, items, max_len=a.max_len, device=device, window=a.window,
+                                     carry=not a.no_carry, banks=not a.no_bank)
                 print(s, {k: v["exact"] for k, v in res[s].items() if "/" not in k}, flush=True)
+        if a.lane_windows:
+            from hybridlm.train import evaluate_lanes
+            res["lane_loss"] = evaluate_lanes(model, a.data, {"text": 0.5, "code": 0.5}, a.seq_len, 8,
+                                              a.lane_windows, device, carry=not a.no_carry, banks=not a.no_bank)
+            print("lane_loss", res["lane_loss"], flush=True)
         if "synthetic" in suites:
             res["synthetic"] = [synthetic.evaluate(model, a.synthetic_task, int(L), model.cfg.vocab_size)
                                 for L in a.synthetic_lens.split(",")]
