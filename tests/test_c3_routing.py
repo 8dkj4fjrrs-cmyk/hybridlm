@@ -290,3 +290,16 @@ def test_executed_flops_scale_with_route_rate(bias):
     expected = 2 * T * d * (2 * hkv + 1) + 2 * n * d * 2 * hq
     assert lin_p == expected, (lin_p, expected)
     assert n == int(round(rate * T))  # the blocked backend packs exactly the routed tokens
+
+
+def test_route_guard_stops_a_run_whose_rate_runs_away(tmp_path):
+    import pytest
+    from hybridlm.train import TrainConfig, train
+
+    # route_init_bias 6 keeps every token routed (rate 1 > 2 x 0.25) for the first steps
+    kw = dict(variant="C3", size="tiny", data="synthetic:mqar", seq_len=128, batch_size=2, lr=1e-4,
+              warmup_steps=1, log_every=1, eval_every=1000, device="cpu", steps=10, ckpt_every=100,
+              soft_gate_frac=0.0, route_guard_steps=3, model_overrides={"route_budget": 0.25, "route_init_bias": 6.0})
+    with pytest.raises(RuntimeError, match="route rate outside"):
+        train(TrainConfig(out=str(tmp_path / "r"), **kw))
+    assert (tmp_path / "r" / "ckpt.pt").exists()

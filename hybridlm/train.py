@@ -69,6 +69,9 @@ class TrainConfig:
     carry_state: bool = True
     # with loader "lanes": also evaluate on validation lanes over this many windows (0 = off)
     eval_lane_windows: int = 0
+    # C3 guard: stop (with a checkpoint) if a routed layer's hard route rate stays outside
+    # [budget / 2, 2 x budget] for this many consecutive steps after the soft warm-up (0 = off)
+    route_guard_steps: int = 500
 
 
 def pick_device(name):
@@ -272,6 +275,7 @@ def train(tc: TrainConfig):
     model.train()
     t0, tok_count = time.perf_counter(), 0
     start_step = step
+    route_off = 0  # consecutive steps with a C3 route rate out of range
     while step < total:
         if tc.stop_after and step - start_step >= tc.stop_after:
             save()
@@ -308,6 +312,15 @@ def train(tc: TrainConfig):
             stats["loss"] += o["loss"].item() / tc.grad_accum
             if o["aux_loss"] is not None:
                 stats["aux"] += o["aux_loss"].item() / tc.grad_accum
+        if tc.route_guard_steps and "Q" in cfg.layout and step >= soft_until:
+            rho = cfg.route_budget
+            off = any(not (rho / 2 <= b.mixer.stats.get("route_rate", rho) <= 2 * rho)
+                      for b in model.blocks if b.kind == "Q")
+            route_off = route_off + 1 if off else 0
+            if route_off >= tc.route_guard_steps:
+                save()
+                raise RuntimeError(f"C3 route rate outside [{rho / 2}, {2 * rho}] for {route_off} steps "
+                                   f"at step {step}: {model.gate_stats()}")
         gn = torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip).item()
         opt.step()
         opt.zero_grad(set_to_none=True)
