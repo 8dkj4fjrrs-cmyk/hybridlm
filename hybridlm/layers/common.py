@@ -63,9 +63,10 @@ class Rotary(nn.Module):
         self.register_buffer("inv_freq", inv, persistent=False)
 
     def forward(self, x, pos):
-        """x: [B, H, T, D], pos: [T] absolute positions."""
-        f = torch.outer(pos.float(), self.inv_freq.to(pos.device))  # [T, D/2]
-        cos, sin = f.cos()[None, None].to(x.dtype), f.sin()[None, None].to(x.dtype)
+        """x: [B, H, T, D], pos: [T] absolute positions, or [B, T] per-sequence positions."""
+        f = pos.float()[..., None] * self.inv_freq.to(pos.device)  # [T, D/2] or [B, T, D/2]
+        cos, sin = f.cos().to(x.dtype), f.sin().to(x.dtype)
+        cos, sin = (cos[None, None], sin[None, None]) if pos.dim() == 1 else (cos[:, None], sin[:, None])
         x1, x2 = x[..., ::2], x[..., 1::2]
         out = torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
         return out.flatten(-2)

@@ -54,7 +54,7 @@ class TrainConfig:
     device: str = "auto"
     dtype: str = "bf16"  # autocast dtype on CUDA; CPU/MPS run in float32
     compile: bool = False
-    soft_gate_frac: float = 0.1  # C2: train with soft gates (every key visible) for this fraction of steps
+    soft_gate_frac: float = 0.1  # C2/C3: soft gates (every key visible / every query run) for this fraction of steps
     log_every: int = 10
     eval_every: int = 500
     eval_batches: int = 20
@@ -100,9 +100,12 @@ def param_groups(model, wd):
 
 
 def set_soft_gates(model, soft: bool):
+    """Soft warm-up for C2 (every key visible) and C3 (every query computed, scaled by r)."""
     for b in model.blocks:
         if b.kind == "S":
             b.mixer.write_hard = (not soft) and model.cfg.write_hard
+        if b.kind == "Q":
+            b.mixer.route_hard = (not soft) and model.cfg.route_hard
 
 
 class Logger:
@@ -176,7 +179,7 @@ def train(tc: TrainConfig):
     use_amp = device.type == "cuda" and amp_dtype is not None
     amp = torch.autocast("cuda", dtype=amp_dtype) if use_amp else torch.autocast("cpu", enabled=False)
     log = Logger(out / "log.jsonl")
-    soft_until = int(tc.soft_gate_frac * total) if "S" in cfg.layout else 0
+    soft_until = int(tc.soft_gate_frac * total) if ("S" in cfg.layout or "Q" in cfg.layout) else 0
 
     def save():
         tmp = out / "ckpt.pt.tmp"

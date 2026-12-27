@@ -68,9 +68,22 @@ class ModelConfig:
     # budget, below 0.5, so nothing was written)
     write_budget_loss: str = "hard"
 
-    # C3: attention on demand
+    # C3: attention on demand. Token t runs its query, attention and output projection
+    # only if r_t = sigmoid(w.x_t + b) > route_threshold. The decision uses x_t alone, so it
+    # is causal and identical in training and decoding. Keys and values are computed for
+    # every token. route_budget is the target fraction of routed tokens, enforced in
+    # training by a straight-through loss on the hard rate (not by the decision).
     route_budget: float = 0.5
-    route_hard: bool = True
+    route_hard: bool = True  # False = soft warm-up: every query runs, output scaled by r
+    route_threshold: float = 0.5
+    route_init_bias: float = 2.0  # r = 0.88 at init: every query routed until the budget loss acts
+    route_probe_frac: float = 1 / 32  # unrouted tokens also computed for router gradient (zero in forward)
+    # "auto" = FlexAttention with a block mask on CUDA, "blocked" elsewhere;
+    # "blocked" = query blocks attend only to keys up to their last position (skips work in eager);
+    # "dense" = reference: every query computed, then masked (for tests only, saves nothing)
+    route_backend: str = "auto"
+    route_pack_multiple: int = 128  # flex backend: packed query length padded to a multiple of this
+    route_block: int = 64  # query block size for the "blocked" backend
 
     aux_loss_weight: float = 0.01  # weight of the C2/C3 budget losses
 
