@@ -25,6 +25,11 @@ from .. import memory
 NEG_INF = float("-inf")
 
 
+def same_doc(qseg, kseg):
+    """[B, Tq, Tk] bool: query and key belong to the same document."""
+    return qseg[:, :, None] == kseg[:, None, :]
+
+
 class Attention(nn.Module):
     def __init__(self, cfg, kind: str = "full"):
         super().__init__()
@@ -66,6 +71,7 @@ class Attention(nn.Module):
             self.bank_age_bias = nn.Parameter(torch.zeros(self.nkv, cfg.bank_age_buckets))
             self.bank_bias._no_weight_decay = True
             self.bank_age_bias._no_weight_decay = True
+        self.mask_backend = getattr(cfg, "attn_mask_backend", "auto")
         self.aux_loss = None  # set on each training forward for selective / routed
         self.stats = {}
 
@@ -82,19 +88,23 @@ class Attention(nn.Module):
 
     # ------------------------------------------------------------------
     def forward(self, x, cache: dict | None = None, bank: dict | None = None, resets=None, doc_ids=None,
-                repo_ids=None, **_):
+                repo_ids=None, seg=None, **_):
         """bank (PM-2, selective layers with bank_size > 0): this row's bank, read in the window
         and updated in place at its end. In decoding the bank comes in the cache ("bank") and
         is updated only by ``HybridLM.end_session``. resets / doc_ids / repo_ids give each
-        token's document and repository, which decide which bank entries it may read."""
+        token's document and repository, which decide which bank entries it may read.
+        seg [B, T] (doc_mask, no cache): each token's document; key j is visible to query i
+        only if seg[j] == seg[i], in every attention kind."""
         B, T, _ = x.shape
+        if cache is not None:
+            seg = None  # a decoding session is one document
         start = 0 if cache is None else cache.get("n", 0)
         pos = torch.arange(start, start + T, device=x.device)
         k_raw = self.k_proj(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
         k = self.rope(k_raw, pos)
         if self.kind == "routed":  # queries are computed inside, only for routed tokens
-            out = self._routed(x, k, v, pos, cache)
+            out = self._routed(x, k, v, pos, cache, seg)
             if cache is not None:
                 cache["n"] = start + T
             return out
@@ -104,11 +114,11 @@ class Attention(nn.Module):
         if self.kind == "selective":
             bk = bank if bank is not None else (cache.get("bank") if cache is not None else None)
             if self.bank_size and bk is not None:
-                o = self._selective_bank(x, q, q_raw, k, k_raw, v, pos, cache, bk, resets, doc_ids, repo_ids)
+                o = self._selective_bank(x, q, q_raw, k, k_raw, v, pos, cache, bk, resets, doc_ids, repo_ids, seg)
             else:
-                o = self._selective(x, q, k, v, pos, cache)
+                o = self._selective(x, q, k, v, pos, cache, seg)
         else:
-            o = self._standard(q, k, v, pos, cache)
+            o = self._standard(q, k, v, pos, cache, seg)
 
         o = o.transpose(1, 2).reshape(B, T, self.nh * self.hd)
         if cache is not None:
@@ -116,7 +126,7 @@ class Attention(nn.Module):
         return self.o_proj(o)
 
     # ------------------------------------------------------------------
-    def _routed(self, x, k, v, pos, cache):
+    def _routed(self, x, k, v, pos, cache, seg=None):
         """C3. y_t = m_t * r_t * W_o Attn(q_t, K_<=t, V_<=t), with r_t = sigmoid(w.x_t + b) and
         m_t = [r_t > threshold]. Only routed tokens (plus, in training, a few probe tokens
         whose contribution is exactly zero in the forward pass) get a query: they are
@@ -167,8 +177,10 @@ class Attention(nn.Module):
 
         if backend == "dense":  # reference: every query computed, then masked; saves nothing
             q = self.rope(self.q_proj(x).view(B, T, self.nh, self.hd).transpose(1, 2), pos)
-            o = F.scaled_dot_product_attention(q, self._expand(k_all), self._expand(v_all),
-                                               attn_mask=kpos[None, :] <= pos[:, None])
+            dm = kpos[None, :] <= pos[:, None]
+            if seg is not None:
+                dm = (dm[None] & same_doc(seg, seg))[:, None]
+            o = F.scaled_dot_product_attention(q, self._expand(k_all), self._expand(v_all), attn_mask=dm)
             o = self.o_proj(o.transpose(1, 2).reshape(B, T, self.nh * self.hd))
             self.stats.update(attn_pairs=B * T * L, attn_pairs_causal=causal_pairs)
             return o * (scale * sel).to(o.dtype)[..., None]
@@ -185,7 +197,10 @@ class Attention(nn.Module):
         qpos_eff = torch.where(valid, qpos, kpos[0].expand_as(qpos))
         xs = x.gather(1, idx[..., None].expand(-1, -1, d))
         q = self.rope(self.q_proj(xs).view(B, npad, self.nh, self.hd).transpose(1, 2), qpos)
-        o, pairs = self._packed_attention(q, self._expand(k_all), self._expand(v_all), qpos_eff, kpos, backend)
+        # padded rows take the first key's document, so no row is fully masked (that would be NaN)
+        qseg = None if seg is None else torch.where(valid, seg.gather(1, idx), seg[:, :1].expand_as(idx))
+        o, pairs = self._packed_attention(q, self._expand(k_all), self._expand(v_all), qpos_eff, kpos, backend,
+                                          qseg=qseg, kseg=seg)
         o = self.o_proj(o.transpose(1, 2).reshape(B, npad, self.nh * self.hd))
         s = scale.gather(1, idx) * valid
         o = o * s.to(o.dtype)[..., None]
@@ -193,18 +208,22 @@ class Attention(nn.Module):
         self.stats.update(attn_pairs=pairs, attn_pairs_causal=causal_pairs, packed_len=npad)
         return out
 
-    def _packed_attention(self, q, K, V, qpos, kpos, backend):
+    def _packed_attention(self, q, K, V, qpos, kpos, backend, qseg=None, kseg=None):
         """q: [B, H, n, D] packed queries at positions qpos [B, n] (ascending per row);
         K, V: [B, H, L, D] at positions kpos [L] (ascending). Query i sees key j iff
-        kpos[j] <= qpos[i]. Returns the output and the number of (query, key) pairs
-        the backend actually computes."""
+        kpos[j] <= qpos[i] (and, with qseg [B, n] / kseg [B, L], qseg[i] == kseg[j]).
+        Returns the output and the number of (query, key) pairs the backend actually computes."""
         B, H, n, _ = q.shape
         L = K.shape[2]
         if backend == "flex":
             from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-            def mask_mod(b, h, qi, ki):
-                return kpos[ki] <= qpos[b, qi]
+            if qseg is None:
+                def mask_mod(b, h, qi, ki):
+                    return kpos[ki] <= qpos[b, qi]
+            else:
+                def mask_mod(b, h, qi, ki):
+                    return (kpos[ki] <= qpos[b, qi]) & (kseg[b, ki] == qseg[b, qi])
 
             bm = create_block_mask(mask_mod, B=B, H=None, Q_LEN=n, KV_LEN=L, device=q.device)
             o = flex_attention(q, K, V, block_mask=bm)
@@ -219,6 +238,8 @@ class Attention(nn.Module):
                 qb, pb = q[:, :, j:j + bq], qpos[:, j:j + bq]
                 kend = int(torch.searchsorted(kpos, pb.max(), right=True).item())  # keys after this are unseen
                 mask = kpos[None, None, None, :kend] <= pb[:, None, :, None]
+                if qseg is not None:
+                    mask = mask & (kseg[:, None, None, :kend] == qseg[:, None, j:j + bq, None])
                 outs.append(F.scaled_dot_product_attention(qb, K[:, :, :kend], V[:, :, :kend], attn_mask=mask))
                 pairs += B * qb.shape[2] * kend
             return torch.cat(outs, 2), pairs
@@ -229,7 +250,7 @@ class Attention(nn.Module):
         rep = self.nh // self.nkv
         return t if rep == 1 else t.repeat_interleave(rep, dim=1)
 
-    def _standard(self, q, k, v, pos, cache):
+    def _standard(self, q, k, v, pos, cache, seg=None):
         if cache is not None and "k" in cache:
             k_all = torch.cat([cache["k"], k], dim=2)
             v_all = torch.cat([cache["v"], v], dim=2)
@@ -244,7 +265,10 @@ class Attention(nn.Module):
                 cache.update(k=k_all, v=v_all, pos=kpos)
         K, V = self._expand(k_all), self._expand(v_all)
 
+        same = None if seg is None else same_doc(seg, seg)[:, None]  # [B, 1, T, T]
         if self.kind == "full":
+            if same is not None:
+                return self._doc_full(q, K, V, seg)
             if kpos.numel() == pos.numel():  # no past: fast causal path
                 return F.scaled_dot_product_attention(q, K, V, is_causal=True)
             if pos.numel() == 1:
@@ -253,11 +277,35 @@ class Attention(nn.Module):
             return F.scaled_dot_product_attention(q, K, V, attn_mask=mask)
         if self.kind == "window":
             mask = (kpos[None, :] <= pos[:, None]) & (kpos[None, :] > pos[:, None] - self.window)
+            if same is not None:
+                mask = mask & same
             return F.scaled_dot_product_attention(q, K, V, attn_mask=mask)
         if self.kind == "sparse":
             mask = self._sparse_mask(q, K, pos, kpos)
+            if same is not None:
+                mask = mask & same
             return F.scaled_dot_product_attention(q, K, V, attn_mask=mask)
         raise AssertionError(self.kind)
+
+    def _doc_full(self, q, K, V, seg):
+        """Causal attention within documents (training / full forward, no cache).
+        flex: FlexAttention with a document-causal block mask, so blocks that lie entirely
+        across a boundary are skipped; sdpa: a dense boolean mask (the CPU reference)."""
+        backend = self.mask_backend
+        if backend == "auto":
+            backend = "flex" if q.is_cuda else "sdpa"
+        if backend == "flex":
+            from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+            def mask_mod(b, h, qi, ki):
+                return (ki <= qi) & (seg[b, ki] == seg[b, qi])
+
+            B, _, T, _ = q.shape
+            bm = create_block_mask(mask_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=q.device)
+            return flex_attention(q, K, V, block_mask=bm)
+        T = q.shape[2]
+        causal = torch.ones(T, T, dtype=torch.bool, device=q.device).tril()
+        return F.scaled_dot_product_attention(q, K, V, attn_mask=(causal[None] & same_doc(seg, seg))[:, None])
 
     def _sparse_mask(self, q, K, pos, kpos):
         """Each query sees a local window plus the top-k earlier key blocks, chosen by
@@ -305,7 +353,7 @@ class Attention(nn.Module):
         return p, bias, written
 
     # ------------------------------------------------------------------
-    def _selective(self, x, q, k, v, pos, cache):
+    def _selective(self, x, q, k, v, pos, cache, seg=None):
         """C2. Key j is visible to query i if j <= i and either the gate wrote j to the
         KV cache (p_j > 0.5) or i - j < write_local_window. Visible keys get the bias
         log p_j, so the gate is trained through the attention weights of the tokens it
@@ -329,6 +377,8 @@ class Attention(nn.Module):
 
         vis = (kpos[None, :] <= pos[:, None])[None] & (
             w_all[:, None, :] | (kpos[None, :] > pos[:, None] - W)[None])  # [B, T, L]
+        if seg is not None:
+            vis = vis & same_doc(seg, seg)
         mask = torch.where(vis, b_all[:, None, :].to(q.dtype), torch.tensor(NEG_INF, dtype=q.dtype, device=q.device))
         o = F.scaled_dot_product_attention(q, self._expand(k_all), self._expand(v_all), attn_mask=mask[:, None])
 
@@ -342,7 +392,7 @@ class Attention(nn.Module):
         return o
 
     # ------------------------------------------------------------------
-    def _selective_bank(self, x, q, q_raw, k, k_raw, v, pos, cache, bank, resets, doc_ids, repo_ids):
+    def _selective_bank(self, x, q, q_raw, k, k_raw, v, pos, cache, bank, resets, doc_ids, repo_ids, seg=None):
         """C2 plus PM-2. One softmax over (a) the window's keys, visible as in C2 (written or
         within the local window), with RoPE and the log p bias, and (b) the bank's slots that
         are in scope, matched by content: q_raw . k_bank / sqrt(d) + b_h + a_h(age bucket).
@@ -379,6 +429,8 @@ class Attention(nn.Module):
 
         vis = (kpos[None, :] <= pos[:, None])[None] & (
             w_all[:, None, :] | (kpos[None, :] > pos[:, None] - W)[None])  # [B, T, L]
+        if seg is not None:
+            vis = vis & same_doc(seg, seg)
         mask_w = torch.where(vis, b_all[:, None, :].to(q.dtype), torch.tensor(NEG_INF, dtype=q.dtype, device=q.device))
         vis_b = memory.visibility(bank, doc_tok, repo_tok, self.bank_scope)  # [B, T, m]
         bucket = memory.age_bucket(bank["bank_age"], self.bank_buckets)  # [B, m]

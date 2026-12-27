@@ -146,12 +146,14 @@ def evaluate(model, tc, data_dir, device, amp):
 
 @torch.no_grad()
 def evaluate_lanes(model, data_dir, mix, seq_len, batch_size, n_windows, device, carry=True, banks=True,
-                   seed=0, amp=None):
+                   seed=0, amp=None, per_doc=None):
     """PM-1 / PM-2 validation: the val split read as document lanes (fresh lanes, never the
     training ones), n_windows consecutive windows. carry=False zeroes the state at every
     window (E4-c / E5-c style). Loss is reported overall and by the token's offset within
     its document, in multiples of the window T: [0, T), [T, 2T), [2T, 4T), [4T, 8T), 8T and
-    up, and "later" (offset >= T), where only carried memory can help."""
+    up, and "later" (offset >= T), where only carried memory can help.
+    per_doc: a dict to fill with {bucket: {doc id: [nll sum, tokens]}}, the per-document
+    sums that the paired cluster bootstrap (evals.stats) resamples."""
     import torch.nn.functional as F
 
     was = model.training
@@ -183,6 +185,16 @@ def evaluate_lanes(model, data_dir, mix, seq_len, batch_size, n_windows, device,
             sel = (off >= lo) & ((off < hi) if hi is not None else True)
             sums[name][0] += nll[sel].sum().item()
             sums[name][1] += int(sel.sum())
+            if per_doc is not None and sel.any():
+                docs = b["doc_ids"][sel]
+                d_u, inv = torch.unique(docs, return_inverse=True)
+                s_ = torch.zeros(len(d_u), dtype=torch.float64).index_add_(0, inv, nll[sel].double())
+                n_ = torch.bincount(inv, minlength=len(d_u))
+                acc = per_doc.setdefault(name, {})
+                for dd, ss, nn in zip(d_u.tolist(), s_.tolist(), n_.tolist()):
+                    e = acc.setdefault(int(dd), [0.0, 0])
+                    e[0] += ss
+                    e[1] += int(nn)
         st = model.detach_state(st)
     model.train(was)
     return {f"loss_{k}": (v[0] / v[1] if v[1] else None) for k, v in sums.items()} | \
@@ -207,6 +219,7 @@ def train(tc: TrainConfig):
     else:
         meta = read_meta(tc.data)
         overrides.setdefault("vocab_size", meta["vocab_size"])
+        overrides.setdefault("eos_id", meta.get("eos_id"))  # doc_mask: boundaries on the random loader
         cfg = make_config(tc.variant, tc.size, **overrides)
         if tc.loader == "lanes":
             loader = LaneLoader(tc.data, "train", tc.mix, tc.seq_len, tc.batch_size, tc.grad_accum, seed=tc.seed)

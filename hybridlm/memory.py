@@ -16,7 +16,13 @@ recurrent state, as flat tensors named ``bank_*``:
     bank_counter      [B]     writes so far (for bank_seq)
     bank_cur_doc      [B]     running document counter, used when no doc ids are given
     bank_h            [B, m, d] (only with bank_store_inputs) the layer input at write time,
-                      kept to measure how stale stored keys become as weights change
+                      kept to measure how stale stored keys become as weights change.
+                      DIAGNOSTIC ONLY: no inference path reads it, it is not part of the
+                      inference bank, and save_banks leaves it out unless asked.
+
+Memory accounting (manifest revision 3, section 6): ``bank_memory`` counts the inference
+bank (every bank_* tensor but bank_h) and the diagnostic bytes separately;
+``commit_buffer_bytes`` counts what a decoding session holds until ``end_session``.
 
 Bank tensors never require gradients. All updates happen under no_grad at the end of a
 window (training) or of a session (decoding), so a window always reads the bank as it was
@@ -33,8 +39,46 @@ SCOPES = ("doc", "repo", "session")
 FORMAT = "hybridlm-bank/1"
 
 
-def bank_keys(bank: dict):
-    return [k for k in bank if k.startswith("bank_")]
+DIAGNOSTIC_KEYS = ("bank_h",)
+
+
+def bank_keys(bank: dict, diagnostics: bool = True):
+    """The bank tensors in a state entry; diagnostics=False: the inference bank only."""
+    return [k for k in bank if k.startswith("bank_") and (diagnostics or k not in DIAGNOSTIC_KEYS)]
+
+
+def _nbytes(t) -> int:
+    return t.numel() * t.element_size() if torch.is_tensor(t) else 0
+
+
+def bank_memory(state) -> dict:
+    """Bytes of every persistent bank tensor in a state (all layers, all rows): the inference
+    bank (keys, values and all metadata) and, separately, the diagnostic-only inputs."""
+    inf, diag, per_layer = 0, 0, {}
+    for i, st in enumerate(state):
+        if st is None or "bank_k" not in st:
+            continue
+        a = sum(_nbytes(st[k]) for k in bank_keys(st, diagnostics=False))
+        b = sum(_nbytes(st[k]) for k in DIAGNOSTIC_KEYS if k in st)
+        per_layer[i] = {"inference_bytes": a, "diagnostic_bytes": b}
+        inf, diag = inf + a, diag + b
+    return {"inference_bytes": inf, "diagnostic_bytes": diag, "layers": per_layer}
+
+
+# entries of a C2 decode cache that C2 without a bank holds too (its KV cache)
+_C2_CACHE_KEYS = ("k", "v", "bias", "written", "pos", "n", "n_written", "bank")
+
+
+def commit_buffer_bytes(cache) -> int:
+    """Bytes a PM-2 decoding session holds for the end-of-session commit, beyond C2's own KV
+    cache and the bank itself: pre-RoPE keys, gate decisions, attention mass, tags and (with
+    bank_store_inputs) inputs. It grows with the session; read it at the end for its peak."""
+    total = 0
+    for c in cache:
+        if "bank" not in c:
+            continue
+        total += sum(_nbytes(v) for k, v in c.items() if k not in _C2_CACHE_KEYS)
+    return total
 
 
 def ensure_bank(bank: dict, B: int, m: int, nkv: int, hd: int, device, dtype, d_inputs: int | None = None):
@@ -171,14 +215,16 @@ def model_fingerprint(model) -> str:
     return h.hexdigest()
 
 
-def save_banks(model, state, path, row: int = 0):
-    """Save the banks of one batch row (a session) with the model's fingerprint."""
+def save_banks(model, state, path, row: int = 0, diagnostics: bool = False):
+    """Save the inference bank of one batch row (a session) with the model's fingerprint:
+    keys, values and all metadata. diagnostics=True also saves bank_h (staleness inputs),
+    which inference never reads; keep such a file apart from the inference bank."""
     layers = {}
     for i, (blk, st) in enumerate(zip(model.blocks, state)):
         if st is not None and "bank_k" in st:
-            layers[i] = {k: st[k][row:row + 1].detach().cpu().clone() for k in bank_keys(st)}
+            layers[i] = {k: st[k][row:row + 1].detach().cpu().clone() for k in bank_keys(st, diagnostics)}
     torch.save({"format": FORMAT, "fingerprint": model_fingerprint(model), "scope": model.cfg.bank_scope,
-                "bank_size": model.cfg.bank_size, "layers": layers}, path)
+                "bank_size": model.cfg.bank_size, "diagnostics": diagnostics, "layers": layers}, path)
 
 
 def load_banks(model, path, device=None):

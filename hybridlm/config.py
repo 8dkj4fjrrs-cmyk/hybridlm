@@ -98,6 +98,17 @@ class ModelConfig:
 
     aux_loss_weight: float = 0.01  # weight of the C2/C3 budget losses
 
+    # Document isolation inside a window (stage 2, every newly trained run). True: key j is
+    # visible to query i only if both belong to the same document, in every attention kind,
+    # and recurrent state and convolution inputs are reset at document starts. Documents come
+    # from doc_ids, else resets, else the eos_id tokens of input_ids (an eos token belongs to
+    # the document it ends). False is the stage-1 pilot behaviour (no boundary handling).
+    # Decoding (a cache) is one document per session and is not masked.
+    doc_mask: bool = False
+    eos_id: int | None = None
+    # masked full attention: "auto" = FlexAttention on CUDA, SDPA with a boolean mask elsewhere
+    attn_mask_backend: str = "auto"
+
     # kernels: "auto" uses flash-linear-attention on CUDA when installed
     kernel: str = "auto"
 
@@ -109,6 +120,8 @@ class ModelConfig:
             raise ValueError(f"unknown layer types {bad} in layout")
         if self.bank_scope not in ("doc", "repo", "session"):
             raise ValueError(f"bank_scope must be doc, repo or session, not {self.bank_scope!r}")
+        if self.attn_mask_backend not in ("auto", "flex", "sdpa"):
+            raise ValueError(f"attn_mask_backend must be auto, flex or sdpa, not {self.attn_mask_backend!r}")
         if self.mlp_hidden is None:
             self.mlp_hidden = _round(8 * self.d_model / 3, 32)
         if self.attn_heads is None:

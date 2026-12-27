@@ -36,11 +36,14 @@ class Block(nn.Module):
         self.norm2 = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.mlp = SwiGLU(cfg.d_model, cfg.mlp_hidden)
 
-    def forward(self, x, cache=None, v_first=None, resets=None, bank=None, doc_ids=None, repo_ids=None):
+    def forward(self, x, cache=None, v_first=None, resets=None, bank=None, doc_ids=None, repo_ids=None, seg=None):
         if self.kind in RECURRENT:
             h = self.mixer(self.norm1(x), cache=cache, v_first=v_first, resets=resets)
         elif self.kind == "S":
-            h = self.mixer(self.norm1(x), cache=cache, bank=bank, resets=resets, doc_ids=doc_ids, repo_ids=repo_ids)
+            h = self.mixer(self.norm1(x), cache=cache, bank=bank, resets=resets, doc_ids=doc_ids, repo_ids=repo_ids,
+                           seg=seg)
+        elif self.kind in ATTN_KIND:
+            h = self.mixer(self.norm1(x), cache=cache, seg=seg)
         else:
             h = self.mixer(self.norm1(x), cache=cache, v_first=v_first)
         if isinstance(h, tuple):  # RWKV-7 passes v_first along the stack
@@ -180,6 +183,7 @@ class HybridLM(nn.Module):
         aux_loss (C2/C3 budget losses, or None) and total (what to backprop).
         """
         assert cache is None or state is None, "use either a decode cache or a carried state"
+        resets, seg = self.document_segments(input_ids, resets, doc_ids, cache)
         x = self.embed(input_ids)
         v_first = None
         for i, blk in enumerate(self.blocks):
@@ -187,7 +191,7 @@ class HybridLM(nn.Module):
             c = cache[i] if cache is not None else (st if blk.kind in RECURRENT else None)
             bank = st if (blk.kind == "S" and cache is None) else None
             x, v_first = blk(x, cache=c, v_first=v_first, resets=resets, bank=bank, doc_ids=doc_ids,
-                             repo_ids=repo_ids)
+                             repo_ids=repo_ids, seg=seg)
         x = self.norm_f(x)
         w = self.embed.weight if self.lm_head is None else self.lm_head.weight
         logits = F.linear(x, w)
@@ -199,6 +203,22 @@ class HybridLM(nn.Module):
             out["aux_loss"] = aux
             out["total"] = loss if aux is None else loss + self.cfg.aux_loss_weight * aux
         return out
+
+    def document_segments(self, input_ids, resets=None, doc_ids=None, cache=None):
+        """With cfg.doc_mask: (resets, seg), where seg [B, T] numbers each token's document so
+        that attention can be limited to equal seg. Documents come from doc_ids, else resets,
+        else cfg.eos_id in input_ids (the token after an eos starts a new document, which also
+        resets the recurrent layers). Without doc_mask, or when decoding: (resets, None)."""
+        if not self.cfg.doc_mask or cache is not None:
+            return resets, None
+        if doc_ids is not None:
+            return resets, doc_ids
+        if resets is None and self.cfg.eos_id is not None:
+            resets = torch.zeros_like(input_ids, dtype=torch.bool)
+            resets[:, 1:] = input_ids[:, :-1] == self.cfg.eos_id
+        if resets is None:
+            return None, None
+        return resets, resets.long().cumsum(1)
 
     # ------------------------------------------------------------------
     @torch.no_grad()
