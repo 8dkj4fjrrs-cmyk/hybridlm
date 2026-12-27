@@ -13,6 +13,7 @@ from .layers.common import RMSNorm, SwiGLU
 from .layers.recurrent import RWKV7, GatedDeltaNet
 
 ATTN_KIND = {"A": "full", "W": "window", "N": "sparse", "S": "selective", "Q": "routed"}
+RECURRENT = ("R", "L")  # layers whose state PM-1 carries across training windows
 
 
 def make_mixer(cfg: ModelConfig, ch: str, idx: int) -> nn.Module:
@@ -34,8 +35,11 @@ class Block(nn.Module):
         self.norm2 = RMSNorm(cfg.d_model, cfg.norm_eps)
         self.mlp = SwiGLU(cfg.d_model, cfg.mlp_hidden)
 
-    def forward(self, x, cache=None, v_first=None):
-        h = self.mixer(self.norm1(x), cache=cache, v_first=v_first)
+    def forward(self, x, cache=None, v_first=None, resets=None):
+        if self.kind in RECURRENT:
+            h = self.mixer(self.norm1(x), cache=cache, v_first=v_first, resets=resets)
+        else:
+            h = self.mixer(self.norm1(x), cache=cache, v_first=v_first)
         if isinstance(h, tuple):  # RWKV-7 passes v_first along the stack
             h, v_first = h
         x = x + h
@@ -81,6 +85,30 @@ class HybridLM(nn.Module):
     def new_cache(self):
         return [dict() for _ in self.blocks]
 
+    # ------------------------------------------------------------------
+    # PM-1: recurrent state carried across consecutive training windows of a document.
+    # The state is a list with one dict per block (S and the conv tails) for recurrent blocks
+    # and None for the rest; attention layers never carry anything across windows.
+    def new_state(self):
+        return [dict() if b.kind in RECURRENT else None for b in self.blocks]
+
+    @staticmethod
+    def detach_state(state):
+        """The state to carry into the next window: same values, no autograd history."""
+        return [None if s is None else {k: v.detach() for k, v in s.items()} for s in state]
+
+    @staticmethod
+    def reset_state_rows(state, rows):
+        """Zero the carried state of the given batch rows (bool [B]), e.g. at a lane reset."""
+        keep = (~rows).float()
+        out = []
+        for s in state:
+            if s is None:
+                out.append(None)
+                continue
+            out.append({k: v * keep.to(v.dtype).view(-1, *[1] * (v.dim() - 1)) for k, v in s.items()})
+        return out
+
     def aux_loss(self):
         losses = [b.mixer.aux_loss for b in self.blocks if getattr(b.mixer, "aux_loss", None) is not None]
         return sum(losses) / len(losses) if losses else None
@@ -93,16 +121,24 @@ class HybridLM(nn.Module):
         return out
 
     # ------------------------------------------------------------------
-    def forward(self, input_ids, labels=None, cache=None, loss_mask=None):
+    def forward(self, input_ids, labels=None, cache=None, loss_mask=None, state=None, resets=None):
         """input_ids: [B, T]. labels: [B, T] next-token targets (-100 = ignore).
+
+        state (PM-1): from new_state() or the previous window; the recurrent blocks start
+        from it and update it in place to this window's final state (with autograd history:
+        the caller detaches it before the next window). Not used together with cache.
+        resets: optional [B, T] bool, True at the first token of a new document; recurrent
+        state and convolution inputs from before it are dropped.
 
         Returns a dict with logits, and when labels are given: loss (LM loss),
         aux_loss (C2/C3 budget losses, or None) and total (what to backprop).
         """
+        assert cache is None or state is None, "use either a decode cache or a carried state"
         x = self.embed(input_ids)
         v_first = None
         for i, blk in enumerate(self.blocks):
-            x, v_first = blk(x, cache=None if cache is None else cache[i], v_first=v_first)
+            c = cache[i] if cache is not None else (state[i] if state is not None else None)
+            x, v_first = blk(x, cache=c, v_first=v_first, resets=resets)
         x = self.norm_f(x)
         w = self.embed.weight if self.lm_head is None else self.lm_head.weight
         logits = F.linear(x, w)

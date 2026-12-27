@@ -56,12 +56,14 @@ class GatedDeltaNet(nn.Module):
             dt = torch.exp(torch.rand(self.nh) * (math.log(0.1) - math.log(0.001)) + math.log(0.001)).clamp_min(1e-4)
             self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
 
-    def forward(self, x, cache: dict | None = None, **_):
+    def forward(self, x, cache: dict | None = None, resets=None, **_):
+        """cache: decode cache, or the carried training state (PM-1); updated in place.
+        resets: optional [B, T] bool, True where a new document starts (state dropped there)."""
         B, T, _ = x.shape
         c = cache if cache is not None else {}
-        q, c_q = self.q_conv(self.q_proj(x), c.get("conv_q"))
-        k, c_k = self.k_conv(self.k_proj(x), c.get("conv_k"))
-        v, c_v = self.v_conv(self.v_proj(x), c.get("conv_v"))
+        q, c_q = self.q_conv(self.q_proj(x), c.get("conv_q"), resets)
+        k, c_k = self.k_conv(self.k_proj(x), c.get("conv_k"), resets)
+        v, c_v = self.v_conv(self.v_proj(x), c.get("conv_v"), resets)
         dt = v.dtype  # the compute dtype (bf16 under autocast)
         q = F.normalize(q.view(B, T, self.nh, self.hk).float(), dim=-1).to(dt)
         k = F.normalize(k.view(B, T, self.nh, self.hk).float(), dim=-1).to(dt)
@@ -72,7 +74,7 @@ class GatedDeltaNet(nn.Module):
         g = -self.A_log.float().exp() * F.softplus(self.a_proj(x).float() + self.dt_bias.float())
         o, S = gated_delta_rule(q, k, v, g, beta,
                                 initial_state=c.get("S"), output_final_state=cache is not None,
-                                backend=self.kernel, chunk_size=self.chunk_size)
+                                backend=self.kernel, chunk_size=self.chunk_size, resets=resets)
         if cache is not None:
             cache.update(S=S, conv_q=c_q, conv_k=c_k, conv_v=c_v)
         gate = self.g_proj(x).view(B, T, self.nh, self.hv)

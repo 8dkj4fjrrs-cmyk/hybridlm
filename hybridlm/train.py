@@ -24,7 +24,7 @@ from pathlib import Path
 import torch
 
 from .config import ModelConfig, make_config
-from .data import MixedLoader, SyntheticLoader, read_meta, val_batches
+from .data import LaneLoader, MixedLoader, SyntheticLoader, read_meta, val_batches
 from .model import HybridLM
 
 
@@ -61,6 +61,12 @@ class TrainConfig:
     ckpt_every: int = 500
     synth_eval_lens: list = field(default_factory=list)  # synthetic: extra eval lengths (length generalisation)
     stop_after: int = 0  # stop (with a checkpoint) after this many steps in this process; 0 = run to the end
+    # PM-1. loader "random": independent random windows (the stage-1 setting). "lanes":
+    # document-contiguous lanes (data.LaneLoader), with resets at document boundaries.
+    loader: str = "random"
+    # with loader "lanes": carry each lane's recurrent state (detached) into its next window.
+    # False is the E4-c control: same lanes and resets, state zeroed at every window start.
+    carry_state: bool = True
 
 
 def pick_device(name):
@@ -152,7 +158,12 @@ def train(tc: TrainConfig):
         meta = read_meta(tc.data)
         overrides.setdefault("vocab_size", meta["vocab_size"])
         cfg = make_config(tc.variant, tc.size, **overrides)
-        loader = MixedLoader(tc.data, "train", tc.mix, tc.seq_len, tc.batch_size, seed=tc.seed)
+        if tc.loader == "lanes":
+            loader = LaneLoader(tc.data, "train", tc.mix, tc.seq_len, tc.batch_size, tc.grad_accum, seed=tc.seed)
+        else:
+            assert tc.loader == "random", tc.loader
+            loader = MixedLoader(tc.data, "train", tc.mix, tc.seq_len, tc.batch_size, seed=tc.seed)
+    lanes = tc.loader == "lanes" and not synthetic
 
     model = HybridLM(cfg).to(device)
     tokens_per_step = tc.batch_size * tc.grad_accum * tc.seq_len
@@ -161,12 +172,30 @@ def train(tc: TrainConfig):
     opt = torch.optim.AdamW(param_groups(model, tc.weight_decay), lr=tc.lr, betas=(tc.beta1, tc.beta2),
                             fused=device.type == "cuda")
     step = 0
+    # PM-1 lane state, one entry per micro-batch: the carried recurrent state (detached) and
+    # the document each row's last token belonged to
+    lane_state = [None] * tc.grad_accum
+    lane_doc = [None] * tc.grad_accum
+    lane_mismatch = 0  # rows whose stored document did not continue: reset (should stay 0)
     ckpt_path = out / "ckpt.pt"
     if ckpt_path.exists():
         ck = torch.load(ckpt_path, map_location=device, weights_only=False)
+        if lanes != ("lanes" in ck):
+            raise RuntimeError(
+                f"{ckpt_path} was written by a run with loader={'lanes' if 'lanes' in ck else 'random'}; "
+                f"it cannot resume a run with loader={tc.loader}")
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         step = ck["step"]
+        if lanes:
+            ln = ck["lanes"]
+            if ln["carry_state"] != tc.carry_state or ln["grad_accum"] != tc.grad_accum:
+                raise RuntimeError(f"{ckpt_path}: lane settings differ from this run")
+            to_dev = lambda st: None if st is None else [None if d is None else {k: v.to(device) for k, v in d.items()}
+                                                         for d in st]
+            lane_state = [to_dev(st) for st in ln["state"]]
+            lane_doc = [None if d is None else d.clone() for d in ln["doc"]]
+            lane_mismatch = ln["mismatch"]
         print(f"resumed from step {step}")
     (out / "config.json").write_text(json.dumps({"train": dataclasses.asdict(tc), "model": cfg.to_dict(),
                                                  "params": model.num_params(),
@@ -183,8 +212,14 @@ def train(tc: TrainConfig):
 
     def save():
         tmp = out / "ckpt.pt.tmp"
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step, "model_cfg": cfg.to_dict(),
-                    "train_cfg": dataclasses.asdict(tc)}, tmp)
+        ck = {"model": model.state_dict(), "opt": opt.state_dict(), "step": step, "model_cfg": cfg.to_dict(),
+              "train_cfg": dataclasses.asdict(tc)}
+        if lanes:
+            to_cpu = lambda st: None if st is None else [None if d is None else {k: v.cpu() for k, v in d.items()}
+                                                         for d in st]
+            ck["lanes"] = {"state": [to_cpu(st) for st in lane_state], "doc": lane_doc, "mismatch": lane_mismatch,
+                           "carry_state": tc.carry_state, "grad_accum": tc.grad_accum}
+        torch.save(ck, tmp)
         os.replace(tmp, ckpt_path)
 
     model.train()
@@ -201,10 +236,27 @@ def train(tc: TrainConfig):
             g["lr"] = lr
         stats = {"loss": 0.0, "aux": 0.0}
         for micro in range(tc.grad_accum):
-            x, y = loader.get(step * tc.grad_accum + micro)
-            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-            with amp:
-                o = fwd(x, labels=y)
+            if lanes:
+                b = loader.get(step, micro)
+                x, y = b["x"].to(device, non_blocking=True), b["y"].to(device, non_blocking=True)
+                resets = b["resets"].to(device)
+                st = lane_state[micro] if (tc.carry_state and lane_state[micro] is not None) else model.new_state()
+                if tc.carry_state and lane_doc[micro] is not None:
+                    # the carried state is valid only if this window continues the same document
+                    # (or starts a new one, which the reset at t = 0 handles inside the layers)
+                    bad = ~(b["resets"][:, 0] | (b["doc_first"] == lane_doc[micro]))
+                    if bad.any():
+                        lane_mismatch += int(bad.sum())
+                        st = model.reset_state_rows(st, bad.to(device))
+                with amp:
+                    o = fwd(x, labels=y, state=st, resets=resets)
+                lane_state[micro] = model.detach_state(st) if tc.carry_state else None
+                lane_doc[micro] = b["doc_last"]
+            else:
+                x, y = loader.get(step * tc.grad_accum + micro)
+                x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+                with amp:
+                    o = fwd(x, labels=y)
             (o["total"] / tc.grad_accum).backward()
             stats["loss"] += o["loss"].item() / tc.grad_accum
             if o["aux_loss"] is not None:
@@ -220,6 +272,8 @@ def train(tc: TrainConfig):
                 torch.cuda.synchronize()
             dt = time.perf_counter() - t0
             rec = dict(step=step, lr=lr, grad_norm=gn, tokens=step * tokens_per_step, tok_per_s=tok_count / dt, **stats)
+            if lanes:
+                rec["lane_mismatch"] = lane_mismatch
             gs = model.gate_stats()
             if gs:
                 rec["gates"] = gs

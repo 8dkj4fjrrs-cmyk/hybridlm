@@ -46,14 +46,27 @@ class ShortConv(nn.Module):
         self.weight = nn.Parameter(torch.empty(channels, 1, kernel_size))
         nn.init.kaiming_uniform_(self.weight, a=5 ** 0.5)
 
-    def forward(self, x, state: torch.Tensor | None = None):
-        """x: [B, T, C]; state: [B, k-1, C] of previous inputs (or None). Returns (y, new_state)."""
+    def forward(self, x, state: torch.Tensor | None = None, resets: torch.Tensor | None = None):
+        """x: [B, T, C]; state: [B, k-1, C] of previous inputs (or None). Returns (y, new_state).
+
+        resets: optional [B, T] bool, True where a new document starts. Inputs from before a
+        reset never reach outputs at or after it, and the returned state holds only inputs of
+        the last document in the window (zeros for the rest)."""
         B, T, C = x.shape
         prev = x.new_zeros(B, self.k - 1, C) if state is None else state.to(x.dtype)
         xx = torch.cat([prev, x], dim=1)  # [B, T+k-1, C]
-        y = F.conv1d(xx.transpose(1, 2), self.weight.to(x.dtype), groups=C).transpose(1, 2)
-        new_state = xx[:, -(self.k - 1):] if self.k > 1 else xx[:, :0]
-        return F.silu(y), new_state
+        if resets is None or not bool(resets.any()):
+            y = F.conv1d(xx.transpose(1, 2), self.weight.to(x.dtype), groups=C).transpose(1, 2)
+            new_state = xx[:, -(self.k - 1):] if self.k > 1 else xx[:, :0]
+            return F.silu(y), new_state
+        seg = torch.cat([resets.new_zeros(B, self.k - 1, dtype=torch.long),
+                         resets.long().cumsum(1)], dim=1)  # [B, T+k-1]; the carried inputs are segment 0
+        win = xx.unfold(1, self.k, 1)  # [B, T, C, k]: win[..., i] = xx[t + i]
+        same = seg.unfold(1, self.k, 1) == seg[:, self.k - 1:, None]  # [B, T, k]
+        y = torch.einsum("btck,ck->btc", win * same[:, :, None, :].to(x.dtype), self.weight[:, 0].to(x.dtype))
+        tail = xx[:, -(self.k - 1):] if self.k > 1 else xx[:, :0]
+        keep = (seg[:, -(self.k - 1):] == seg[:, -1:]) if self.k > 1 else seg[:, :0].bool()
+        return F.silu(y), tail * keep[..., None].to(x.dtype)
 
 
 class Rotary(nn.Module):
