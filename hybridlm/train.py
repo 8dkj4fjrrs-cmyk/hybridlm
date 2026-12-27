@@ -249,7 +249,7 @@ def train(tc: TrainConfig):
                         lane_mismatch += int(bad.sum())
                         st = model.reset_state_rows(st, bad.to(device))
                 with amp:
-                    o = fwd(x, labels=y, state=st, resets=resets)
+                    o = fwd(x, labels=y, state=st, resets=resets, doc_ids=b["doc_ids"].to(device))
                 lane_state[micro] = model.detach_state(st) if tc.carry_state else None
                 lane_doc[micro] = b["doc_last"]
             else:

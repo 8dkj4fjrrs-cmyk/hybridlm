@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .common import Rotary
+from .. import memory
 
 NEG_INF = float("-inf")
 
@@ -54,6 +55,17 @@ class Attention(nn.Module):
             self._gate_init_bias = cfg.write_gate_init_bias
         if kind == "routed":
             self.router = nn.Linear(d, 1, bias=True)
+        # PM-2 bank (selective layers only)
+        self.bank_size = getattr(cfg, "bank_size", 0) if kind == "selective" else 0
+        if self.bank_size:
+            self.bank_scope, self.bank_decay = cfg.bank_scope, cfg.bank_usage_decay
+            self.bank_buckets, self.bank_store_inputs = cfg.bank_age_buckets, cfg.bank_store_inputs
+            # b_h: calibrates content-only bank logits against rotated in-window logits;
+            # a_h(age): recency over log-spaced age buckets (no position beyond the window)
+            self.bank_bias = nn.Parameter(torch.zeros(self.nkv))
+            self.bank_age_bias = nn.Parameter(torch.zeros(self.nkv, cfg.bank_age_buckets))
+            self.bank_bias._no_weight_decay = True
+            self.bank_age_bias._no_weight_decay = True
         self.aux_loss = None  # set on each training forward for selective / routed
         self.stats = {}
 
@@ -61,27 +73,40 @@ class Attention(nn.Module):
         if self.kind == "selective" and not self.write_gate.weight.is_meta:
             nn.init.zeros_(self.write_gate.weight)
             nn.init.constant_(self.write_gate.bias, self._gate_init_bias)
+        if self.bank_size and not self.bank_bias.is_meta:
+            nn.init.zeros_(self.bank_bias)
+            nn.init.zeros_(self.bank_age_bias)
         if self.kind == "routed" and not self.router.weight.is_meta:
             nn.init.zeros_(self.router.weight)
             nn.init.constant_(self.router.bias, self._route_init_bias)
 
     # ------------------------------------------------------------------
-    def forward(self, x, cache: dict | None = None, **_):
+    def forward(self, x, cache: dict | None = None, bank: dict | None = None, resets=None, doc_ids=None,
+                repo_ids=None, **_):
+        """bank (PM-2, selective layers with bank_size > 0): this row's bank, read in the window
+        and updated in place at its end. In decoding the bank comes in the cache ("bank") and
+        is updated only by ``HybridLM.end_session``. resets / doc_ids / repo_ids give each
+        token's document and repository, which decide which bank entries it may read."""
         B, T, _ = x.shape
         start = 0 if cache is None else cache.get("n", 0)
         pos = torch.arange(start, start + T, device=x.device)
-        k = self.k_proj(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
+        k_raw = self.k_proj(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
-        k = self.rope(k, pos)
+        k = self.rope(k_raw, pos)
         if self.kind == "routed":  # queries are computed inside, only for routed tokens
             out = self._routed(x, k, v, pos, cache)
             if cache is not None:
                 cache["n"] = start + T
             return out
-        q = self.rope(self.q_proj(x).view(B, T, self.nh, self.hd).transpose(1, 2), pos)
+        q_raw = self.q_proj(x).view(B, T, self.nh, self.hd).transpose(1, 2)
+        q = self.rope(q_raw, pos)
 
         if self.kind == "selective":
-            o = self._selective(x, q, k, v, pos, cache)
+            bk = bank if bank is not None else (cache.get("bank") if cache is not None else None)
+            if self.bank_size and bk is not None:
+                o = self._selective_bank(x, q, q_raw, k, k_raw, v, pos, cache, bk, resets, doc_ids, repo_ids)
+            else:
+                o = self._selective(x, q, k, v, pos, cache)
         else:
             o = self._standard(q, k, v, pos, cache)
 
@@ -262,16 +287,9 @@ class Attention(nn.Module):
         in_blk[..., : nb * bs] = sel.gather(-1, blk[None, None, None, : nb * bs].expand(*sel.shape[:3], -1))
         return (in_blk & causal[None, None]) | local[None, None]
 
-    # ------------------------------------------------------------------
-    def _selective(self, x, q, k, v, pos, cache):
-        """C2. Key j is visible to query i if j <= i and either the gate wrote j to the
-        KV cache (p_j > 0.5) or i - j < write_local_window. Visible keys get the bias
-        log p_j, so the gate is trained through the attention weights of the tokens it
-        keeps, and the budget loss pulls the fraction of written tokens (p_j > 0.5)
-        towards write_budget, through a straight-through gradient on p.
-        In soft mode (write_hard=False) every past key is visible; use it as a warm-up.
-        """
-        B, T = x.shape[:2]
+    def _write_gate(self, x):
+        """C2's gate: p, its log (the key bias), which keys are visible (hard: p > 0.5), and the
+        budget loss on the hard write rate."""
         p = torch.sigmoid(self.write_gate(x).float()).squeeze(-1)  # [B, T]
         bias = torch.log(p.clamp_min(1e-6))
         written = (p > 0.5) if self.write_hard else torch.ones_like(p, dtype=torch.bool)
@@ -284,6 +302,19 @@ class Attention(nn.Module):
                 hard = (p > 0.5).float()
                 rate = (hard + p - p.detach()).mean()
                 self.aux_loss = ((rate - self.write_budget) / self.write_budget) ** 2
+        return p, bias, written
+
+    # ------------------------------------------------------------------
+    def _selective(self, x, q, k, v, pos, cache):
+        """C2. Key j is visible to query i if j <= i and either the gate wrote j to the
+        KV cache (p_j > 0.5) or i - j < write_local_window. Visible keys get the bias
+        log p_j, so the gate is trained through the attention weights of the tokens it
+        keeps, and the budget loss pulls the fraction of written tokens (p_j > 0.5)
+        towards write_budget, through a straight-through gradient on p.
+        In soft mode (write_hard=False) every past key is visible; use it as a warm-up.
+        """
+        B, T = x.shape[:2]
+        p, bias, written = self._write_gate(x)
         W = self.write_local_window
 
         if cache is not None and "k" in cache:
@@ -309,6 +340,107 @@ class Attention(nn.Module):
                          written=w_all[:, keep], pos=kpos[keep])
             cache["n_written"] = cache.get("n_written", 0) + int(written[0].sum().item())
         return o
+
+    # ------------------------------------------------------------------
+    def _selective_bank(self, x, q, q_raw, k, k_raw, v, pos, cache, bank, resets, doc_ids, repo_ids):
+        """C2 plus PM-2. One softmax over (a) the window's keys, visible as in C2 (written or
+        within the local window), with RoPE and the log p bias, and (b) the bank's slots that
+        are in scope, matched by content: q_raw . k_bank / sqrt(d) + b_h + a_h(age bucket).
+
+        Training / full forward (cache None): at the end of the window the written tokens
+        (p > 0.5) are committed to the bank. Decoding (cache given, batch 1): the bank is only
+        read; the written entries and the attention mass are accumulated in the cache and
+        committed by ``HybridLM.end_session``.
+        """
+        B, T = x.shape[:2]
+        p, bias, written = self._write_gate(x)
+        W = self.write_local_window
+        memory.ensure_bank(bank, B, self.bank_size, self.nkv, self.hd, x.device, k.dtype,
+                           x.shape[-1] if self.bank_store_inputs else None)
+        doc_tok, repo_tok = memory.token_tags(bank, B, T, x.device, resets, doc_ids, repo_ids)
+        hard = p > 0.5  # what enters the bank, in soft warm-up too
+
+        if cache is not None:
+            assert B == 1, "selective-write cache supports batch size 1"
+            assert resets is None or not bool(resets.any()), "decoding with a bank does not take resets"
+            if "k" in cache:
+                cat = lambda a, b, dim=2: torch.cat([cache[a], b], dim)
+                k_all, v_all, kr_all = cat("k", k), cat("v", v), cat("kraw", k_raw)
+                b_all, w_all, h_all = cat("bias", bias, 1), cat("written", written, 1), cat("hard", hard, 1)
+                kpos = torch.cat([cache["pos"], pos])
+                m_prev, doc_all, repo_all = cache["mass"], cat("doc", doc_tok, 1), cat("repo", repo_tok, 1)
+                x_all = cat("x", x, 1) if "x" in cache else None
+            else:
+                k_all, v_all, kr_all, b_all, w_all, h_all, kpos = k, v, k_raw, bias, written, hard, pos
+                m_prev, doc_all, repo_all = None, doc_tok, repo_tok
+                x_all = x if self.bank_store_inputs else None
+        else:
+            k_all, v_all, b_all, w_all, kpos = k, v, bias, written, pos
+
+        vis = (kpos[None, :] <= pos[:, None])[None] & (
+            w_all[:, None, :] | (kpos[None, :] > pos[:, None] - W)[None])  # [B, T, L]
+        mask_w = torch.where(vis, b_all[:, None, :].to(q.dtype), torch.tensor(NEG_INF, dtype=q.dtype, device=q.device))
+        vis_b = memory.visibility(bank, doc_tok, repo_tok, self.bank_scope)  # [B, T, m]
+        bucket = memory.age_bucket(bank["bank_age"], self.bank_buckets)  # [B, m]
+        lbias = self.bank_bias[None, :, None] + self.bank_age_bias[torch.arange(self.nkv, device=x.device)[None, :, None],
+                                                                   bucket[:, None, :]]  # [B, nkv, m]
+        o, mass_w, mass_b = self._bank_attend(q, q_raw, k_all, v_all, mask_w, bank, vis_b, lbias)
+        self.stats["bank_fill"] = bank["bank_valid"].float().mean().item()
+        self.stats["bank_read_frac"] = (mass_b.sum() / (mass_b.sum() + mass_w.sum())).item()
+
+        if cache is None:
+            cand = dict(k=k_raw.detach(), v=v.detach(), p=p.detach(), mass=mass_w, valid=hard, doc=doc_tok,
+                        repo=repo_tok)
+            if self.bank_store_inputs:
+                cand["h"] = x.detach()
+            memory.commit(bank, mass_b, cand, doc_tok[:, -1], repo_tok[:, -1], self.bank_scope, self.bank_decay)
+        else:
+            mass_all = mass_w if m_prev is None else mass_w + torch.cat([m_prev, mass_w.new_zeros(B, T)], 1)
+            keep = w_all[0] | (kpos > pos[-1] - W)  # same keys C2 keeps; written entries stay to the end
+            upd = dict(k=k_all[:, :, keep], v=v_all[:, :, keep], kraw=kr_all[:, :, keep], bias=b_all[:, keep],
+                       written=w_all[:, keep], hard=h_all[:, keep], pos=kpos[keep], mass=mass_all[:, keep],
+                       doc=doc_all[:, keep], repo=repo_all[:, keep], last_doc=doc_tok[:, -1], last_repo=repo_tok[:, -1])
+            if x_all is not None:
+                upd["x"] = x_all[:, keep]
+            cache.update(upd)
+            cache["bank_mass"] = cache.get("bank_mass", 0) + mass_b
+            cache["n_written"] = cache.get("n_written", 0) + int(written[0].sum().item())
+        return o
+
+    def _bank_attend(self, q, q_raw, k_all, v_all, mask_w, bank, vis_b, lbias):
+        """Attention over window keys and bank slots in one softmax, through one SDPA call.
+        Rotated and unrotated dot products are combined by widening the head dimension:
+        q' = [q_rot, q_raw, 1], window keys [k_rot, 0, 0], bank keys [0, k_bank, bias * sqrt(d)],
+        so q'.k' / sqrt(d) is the rotated logit for window keys and the content logit plus the
+        learned bias for bank slots. Also returns the attention mass (summed over queries and
+        heads) each window key and each bank slot received, computed without gradient."""
+        B, H, T, hd = q.shape
+        s = 1.0 / math.sqrt(hd)
+        dt = q.dtype
+        kb, vb = bank["bank_k"].to(dt), bank["bank_v"].to(dt)
+        pad = 8  # one bias component, padded to a multiple of 8
+        zq = q.new_zeros(B, H, T, pad)
+        zq[..., 0] = 1
+        qq = torch.cat([q, q_raw, zq], -1)
+        kw = torch.cat([k_all, torch.zeros_like(k_all), k_all.new_zeros(*k_all.shape[:3], pad)], -1)
+        bcol = torch.cat([(lbias / s)[..., None].to(dt), kb.new_zeros(*kb.shape[:3], pad - 1)], -1)
+        kbb = torch.cat([torch.zeros_like(kb), kb, bcol], -1)
+        K = self._expand(torch.cat([kw, kbb], 2))
+        V = self._expand(torch.cat([v_all, vb], 2))
+        mask_b = torch.where(vis_b, torch.zeros((), dtype=dt, device=q.device),
+                             torch.tensor(NEG_INF, dtype=dt, device=q.device))
+        mask = torch.cat([mask_w, mask_b], -1)[:, None]  # [B, 1, T, L + m]
+        o = F.scaled_dot_product_attention(qq, K, V, attn_mask=mask, scale=s)
+        with torch.no_grad():
+            Ltot = K.shape[2]
+            mass = torch.zeros(B, Ltot, dtype=torch.float32, device=q.device)
+            step = max(1, (1 << 25) // max(1, B * H * Ltot))
+            Kd = K.detach()
+            for a in range(0, T, step):
+                sc = (qq[:, :, a:a + step].detach().float() @ Kd.float().transpose(-1, -2)) * s + mask[:, :, a:a + step].float()
+                mass += torch.softmax(sc, -1).sum((1, 2))
+        L = k_all.shape[2]
+        return o, mass[:, :L], mass[:, L:]
 
 
 def cache_entries(cache: dict) -> int:

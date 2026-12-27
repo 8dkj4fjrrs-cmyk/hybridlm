@@ -68,6 +68,17 @@ class ModelConfig:
     # budget, below 0.5, so nothing was written)
     write_budget_loss: str = "hard"
 
+    # PM-2: a bounded persistent KV bank in every C2 ("S") layer. 0 = off. At the end of
+    # each window the tokens the write gate wrote enter the bank; when it is full the slot
+    # with the lowest usage (decayed attention mass) is replaced, ties to the oldest. Queries
+    # read the bank by content (keys stored before RoPE) plus a learned per-head bias and a
+    # per-head bias over log-spaced age buckets, in one softmax with the window's keys.
+    bank_size: int = 0
+    bank_scope: str = "doc"  # "doc": cleared at document starts; "repo": at repository changes; "session"
+    bank_usage_decay: float = 0.99
+    bank_age_buckets: int = 8
+    bank_store_inputs: bool = False  # also keep each entry's layer input, to measure staleness
+
     # C3: attention on demand. Token t runs its query, attention and output projection
     # only if r_t = sigmoid(w.x_t + b) > route_threshold. The decision uses x_t alone, so it
     # is causal and identical in training and decoding. Keys and values are computed for
@@ -96,6 +107,8 @@ class ModelConfig:
         bad = set(self.layout) - set("RLKAWNSQ")
         if bad:
             raise ValueError(f"unknown layer types {bad} in layout")
+        if self.bank_scope not in ("doc", "repo", "session"):
+            raise ValueError(f"bank_scope must be doc, repo or session, not {self.bank_scope!r}")
         if self.mlp_hidden is None:
             self.mlp_hidden = _round(8 * self.d_model / 3, 32)
         if self.attn_heads is None:

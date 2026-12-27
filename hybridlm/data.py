@@ -89,6 +89,7 @@ class LaneLoader:
     stateless: a resumed run sees exactly the windows it would have seen.
 
     get() returns x, y [B, T], resets [B, T] (True at the first token of each document),
+    doc_ids [B, T] (the document of every input token, for PM-2's bank scope),
     doc_first [B] (document of x[:, 0]) and doc_last [B] (document of x[:, -1]). Document ids
     are global: source index * 2**40 + document number.
     """
@@ -175,7 +176,7 @@ class LaneLoader:
         res = torch.from_numpy(np.stack([r[1][:T] for r in rows]))
         doc = torch.from_numpy(np.stack([r[2] for r in rows]))
         return dict(x=toks[:, :-1].contiguous(), y=toks[:, 1:].contiguous(), resets=res,
-                    doc_first=doc[:, 0].clone(), doc_last=doc[:, T - 1].clone())
+                    doc_ids=doc[:, :T].contiguous(), doc_first=doc[:, 0].clone(), doc_last=doc[:, T - 1].clone())
 
 
 class SyntheticLoader:
