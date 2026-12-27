@@ -34,7 +34,10 @@ from hybridlm.tokenizer import load_tokenizer, train_bpe  # noqa: E402
 
 TEXT = dict(path="HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", field="text")
 CODE = {
-    "codeparrot": dict(path="codeparrot/codeparrot-clean", name=None, split="train", field="content"),
+    # read as raw json.gz lines: recent pyarrow JSON readers fail on its very large files
+    # ("CAPACITY: This parser can't support a document that big")
+    "codeparrot": dict(path="codeparrot/codeparrot-clean", name=None, split="train", field="content",
+                       jsonl_glob="file-*.json.gz"),
     "stack": dict(path="bigcode/the-stack-dedup", name=None, data_dir="data/python", split="train", field="content"),
 }
 
@@ -52,6 +55,9 @@ def stream(src, seed, skip=0):
             except (UnicodeDecodeError, OSError):
                 continue
         return
+    if src.get("jsonl_glob"):
+        yield from stream_jsonl(src, seed, skip)
+        return
     from datasets import load_dataset
 
     kw = dict(split=src["split"], streaming=True)
@@ -64,6 +70,47 @@ def stream(src, seed, skip=0):
         if i < skip:
             continue
         yield row[src["field"]]
+
+
+def stream_jsonl(src, seed, skip=0, buffer_size=10_000):
+    """Documents from a Hub dataset stored as json(.gz) lines, read line by line.
+
+    Shard order is shuffled by seed and documents pass through a shuffle buffer, like
+    datasets' streaming shuffle."""
+    import gzip
+    import io
+    import random
+
+    from huggingface_hub import HfFileSystem
+
+    fs = HfFileSystem()
+    files = sorted(fs.glob(f"datasets/{src['path']}/{src['jsonl_glob']}"))
+    rng = random.Random(seed)
+    rng.shuffle(files)
+
+    def lines():
+        for f in files:
+            with fs.open(f, "rb", block_size=8 * 2**20) as raw:
+                fh = gzip.open(raw) if f.endswith(".gz") else raw
+                for line in io.TextIOWrapper(fh, encoding="utf-8"):
+                    if line.strip():
+                        yield json.loads(line)[src["field"]]
+
+    buf, i = [], 0
+    for doc in lines():
+        if len(buf) < buffer_size:
+            buf.append(doc)
+            continue
+        j = rng.randrange(buffer_size)
+        doc, buf[j] = buf[j], doc
+        if i >= skip:
+            yield doc
+        i += 1
+    rng.shuffle(buf)
+    for doc in buf:
+        if i >= skip:
+            yield doc
+        i += 1
 
 
 def write_tokens(docs, tok, path, max_tokens, dtype, every=1_000_000):

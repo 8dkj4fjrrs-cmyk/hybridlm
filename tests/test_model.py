@@ -1,3 +1,4 @@
+import math
 import pytest
 import torch
 import torch.nn.functional as F
@@ -117,6 +118,25 @@ def test_window_cache_is_bounded():
     for c, b in zip(cache, m.blocks):
         if b.kind == "W":
             assert c["k"].shape[2] == m.cfg.window
+
+
+def test_write_budget_loss_opens_a_closed_gate():
+    """The budget loss must act on the hard write rate: with every gate value below
+    0.5 nothing is written, so descent has to push the gates up, even though their
+    mean already sits at the budget (the Stage 1 pilot's failure mode)."""
+    m = _model("C2").train()
+    for b in m.blocks:
+        if b.kind == "S":
+            torch.nn.init.zeros_(b.mixer.write_gate.weight)
+            torch.nn.init.constant_(b.mixer.write_gate.bias, math.log(m.cfg.write_budget / (1 - m.cfg.write_budget)))
+    x = torch.randint(0, m.cfg.vocab_size, (2, 64))
+    m(x[:, :-1], labels=x[:, 1:])
+    aux = m.aux_loss()
+    assert aux.item() == pytest.approx(1.0, rel=1e-3)  # hard rate 0 vs budget: relative error 1
+    aux.backward()
+    for b in m.blocks:
+        if b.kind == "S":
+            assert b.mixer.write_gate.bias.grad.item() < 0  # descent raises the gate
 
 
 @pytest.mark.parametrize("v", ["C2", "C3"])
