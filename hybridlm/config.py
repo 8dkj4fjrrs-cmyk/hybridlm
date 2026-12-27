@@ -62,6 +62,11 @@ class ModelConfig:
     write_local_window: int = 64  # the most recent tokens are always visible
     write_gate_init_bias: float = 0.0
     write_hard: bool = True  # hard mask (train == inference); False = soft log-gate bias only
+    # what the budget loss constrains: "hard" = the fraction of tokens actually written
+    # (p > 0.5), with a straight-through gradient, relative to the budget; "mean" = the
+    # mean gate value (the Stage 1 pilot setting, which let every p settle near the
+    # budget, below 0.5, so nothing was written)
+    write_budget_loss: str = "hard"
 
     # C3: attention on demand
     route_budget: float = 0.5

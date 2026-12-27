@@ -41,6 +41,7 @@ class Attention(nn.Module):
         self.sparse_block, self.sparse_topk, self.sparse_window = cfg.sparse_block, cfg.sparse_topk, cfg.sparse_window
         self.write_budget, self.write_local_window = cfg.write_budget, cfg.write_local_window
         self.write_hard = cfg.write_hard
+        self.write_budget_loss = getattr(cfg, "write_budget_loss", "hard")
         self.route_budget, self.route_hard = cfg.route_budget, cfg.route_hard
         if kind == "selective":
             self.write_gate = nn.Linear(d, 1, bias=True)
@@ -160,7 +161,8 @@ class Attention(nn.Module):
         """C2. Key j is visible to query i if j <= i and either the gate wrote j to the
         KV cache (p_j > 0.5) or i - j < write_local_window. Visible keys get the bias
         log p_j, so the gate is trained through the attention weights of the tokens it
-        keeps, and the budget loss pulls the mean gate value towards write_budget.
+        keeps, and the budget loss pulls the fraction of written tokens (p_j > 0.5)
+        towards write_budget, through a straight-through gradient on p.
         In soft mode (write_hard=False) every past key is visible; use it as a warm-up.
         """
         B, T = x.shape[:2]
@@ -169,7 +171,13 @@ class Attention(nn.Module):
         written = (p > 0.5) if self.write_hard else torch.ones_like(p, dtype=torch.bool)
         self.stats["write_rate"] = (p > 0.5).float().mean().item()
         if self.training:
-            self.aux_loss = (p.mean() - self.write_budget) ** 2
+            if self.write_budget_loss == "mean":
+                self.aux_loss = (p.mean() - self.write_budget) ** 2
+            else:
+                # straight-through: the value is the hard write rate, the gradient is d mean(p)
+                hard = (p > 0.5).float()
+                rate = (hard + p - p.detach()).mean()
+                self.aux_loss = ((rate - self.write_budget) / self.write_budget) ** 2
         W = self.write_local_window
 
         if cache is not None and "k" in cache:
