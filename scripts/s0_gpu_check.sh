@@ -9,16 +9,18 @@
 #   Stage 3  data: copy the pilot data to local disk, per-file check
 #   Stage 4  boundaries: how much cross-document context random and lane windows hold, and
 #            validation tokens beyond 2k / 8k into a document (CPU)
-#   Stage 5  timing: 30 optimizer steps of each S2 layout with the exact S2 flags (only
-#            --stop-after differs), masked first, then the unmasked layouts, each in its own
-#            process: masking cost = masked vs unmasked of one layout; architecture cost =
-#            unmasked layouts against each other
+#   Stage 5  timing: 30 optimizer steps of each of the 8 S2 layouts with the exact S2 flags
+#            (only --stop-after differs), masked first, then the same 8 unmasked: 16 runs,
+#            each in its own process. Masking cost = masked vs unmasked of one layout;
+#            architecture cost = unmasked layouts against each other
 #   Stage 6  decode: C2 on lanes vs C2 with the bank (masked, from stage 5's 30-step
 #            checkpoints): latency at 4k and 16k (5 repeats, 256 tokens after 32), KV bytes,
 #            inference bank bytes, commit buffer, peak incremental memory; saved bank file size
 #   Stage 7  C3: executed attention pairs, FLOPs and wall time against full attention, flex
 #            and blocked backends, at 2k and 16k
-#   Stage 8  summary: one JSON and one text table, with the projected cost of each S2 run
+#   Stage 8  summary: one JSON and one text table: masking and architecture cost, the projected
+#            cost of each S2 run, and PM-2 inference memory (KV, recurrent state, bank, commit
+#            buffer, peak incremental memory of C2 with the bank over C2 without it)
 #
 # Stages 0-3 stop the job on any failure. From stage 4 a failed or timed-out item is recorded
 # and the next one runs; the job then exits non-zero. Results go to $OUT as they are made.
@@ -215,6 +217,7 @@ B1_u|B1||{}
 B2_u|B2||{}
 C2_u|C2||{"write_budget": 0.5}
 C3_u|C3||{"route_budget": 0.5}
+A0lanes_u|A0|--loader lanes --carry-state true|{}
 C2lanes_u|C2|--loader lanes --carry-state true|{"write_budget": 0.5}
 C2bank_u|C2|--loader lanes --carry-state true|{"write_budget": 0.5, "bank_size": 1024, "bank_scope": "doc"}
 EOF
@@ -338,24 +341,65 @@ for n in names:
         if a and b:
             mask_cost[n[:-2]] = dict(masked_tok_per_s=a, unmasked_tok_per_s=b, slowdown=round(b / a - 1, 3),
                                      over_15pct=b / a - 1 > 0.15)
+# architecture cost: throughput ratios of unmasked layouts (random loader against B1; lane
+# layouts against A0 on lanes, and the bank against C2 on lanes)
 arch_cost = {}
-base = rows.get("B1_u", {}).get("tok_per_s")
-for n in ("T_u", "B2_u", "C2_u", "C3_u"):
-    if base and rows.get(n, {}).get("tok_per_s"):
-        arch_cost[n + "_vs_B1_u"] = round(rows[n]["tok_per_s"] / base, 3)
+for n, ref in (("T_u", "B1_u"), ("B2_u", "B1_u"), ("C2_u", "B1_u"), ("C3_u", "B1_u"),
+               ("C2lanes_u", "A0lanes_u"), ("C2bank_u", "A0lanes_u"), ("C2bank_u", "C2lanes_u"),
+               ("A0lanes_u", "B1_u")):
+    a, b = rows.get(n, {}).get("tok_per_s"), rows.get(ref, {}).get("tok_per_s")
+    if a and b:
+        arch_cost[f"{n}_vs_{ref}"] = round(a / b, 3)
+# PM-2 inference memory at each decode context: the breakdown for C2 on lanes (E5-c) and C2
+# with the bank (E5), and the additional peak memory decoding with the bank needs
+def decode_rows(name):
+    f = out / f"decode_{name}.json"
+    if not f.exists():
+        return {}
+    res = {}
+    for d in json.loads(f.read_text()).get("efficiency", {}).get("decode", []):
+        if "error" in d:
+            res[d["context"]] = {"error": d["error"]}
+            continue
+        peaks = [r.get("peak_incremental_bytes") for r in d.get("runs", []) if r.get("peak_incremental_bytes") is not None]
+        res[d["context"]] = dict(kv_bytes=d.get("kv_bytes"), recurrent_state_bytes=d.get("recurrent_state_bytes"),
+                                 bank_inference_bytes=d.get("bank_inference_bytes"),
+                                 bank_diagnostic_bytes=d.get("bank_diagnostic_bytes"),
+                                 commit_buffer_bytes=d.get("commit_buffer_bytes"),
+                                 peak_incremental_bytes=max(peaks) if peaks else None,
+                                 latency_median_s=d.get("latency_median_s"), latency_p95_s=d.get("latency_p95_s"))
+    return res
+dec_c, dec_b = decode_rows("C2lanes_m"), decode_rows("C2bank_m")
+pm2_memory = {}
+for ctx in sorted(set(dec_c) | set(dec_b)):
+    c, b = dec_c.get(ctx, {}), dec_b.get(ctx, {})
+    r = {"E5c_C2lanes": c, "E5_C2bank": b}
+    if b.get("bank_inference_bytes") is not None:
+        r["bank_within_4MB"] = b["bank_inference_bytes"] <= 4_000_000
+        r["counted_extra_bytes"] = (b["bank_inference_bytes"] + (b.get("commit_buffer_bytes") or 0)
+                                    + (b.get("kv_bytes") or 0) - (c.get("kv_bytes") or 0))
+    if b.get("peak_incremental_bytes") is not None and c.get("peak_incremental_bytes") is not None:
+        r["additional_peak_incremental_bytes"] = b["peak_incremental_bytes"] - c["peak_incremental_bytes"]
+    pm2_memory[ctx] = r
 extra = {}
 for f in ("boundaries.json", "bank_file.json", "decode_C2lanes_m.json", "decode_C2bank_m.json", "c3_flex.json", "c3_blocked.json"):
     if (out / f).exists():
         extra[f] = json.loads((out / f).read_text())
 s2_runs = ["T_m", "T_m", "B1_m", "B2_m", "C2_m", "C2_m", "C3_m", "A0lanes_m", "A0lanes_m", "C2lanes_m", "C2lanes_m", "C2bank_m"]
 proj = [rows.get(n, {}).get("projected_run_usd") for n in s2_runs]
-summary = dict(timing=rows, masking_cost=mask_cost, architecture_cost=arch_cost,
+summary = dict(timing=rows, masking_cost=mask_cost, architecture_cost=arch_cost, pm2_inference_memory=pm2_memory,
                s2_projected_usd=None if None in proj else round(sum(proj), 2), extra=extra)
 (out / "summary.json").write_text(json.dumps(summary, indent=1))
 for n, r in rows.items():
     print(n, {k: r.get(k) for k in ("tok_per_s", "projected_run_usd", "peak_alloc_GiB", "recompiles", "exit")})
 print("masking cost", mask_cost)
 print("architecture cost", arch_cost)
+for ctx, r in pm2_memory.items():
+    b = r["E5_C2bank"]
+    print(f"PM-2 decode memory at {ctx}: bank {b.get('bank_inference_bytes')} B (within 4 MB: {r.get('bank_within_4MB')}), "
+          f"commit buffer {b.get('commit_buffer_bytes')} B, KV {b.get('kv_bytes')} B vs {r['E5c_C2lanes'].get('kv_bytes')} B, "
+          f"counted extra {r.get('counted_extra_bytes')} B, peak incremental {b.get('peak_incremental_bytes')} B vs "
+          f"{r['E5c_C2lanes'].get('peak_incremental_bytes')} B: additional {r.get('additional_peak_incremental_bytes')} B")
 print("S2 projected USD (12 runs incl. evaluation):", summary["s2_projected_usd"])
 EOF
 end
