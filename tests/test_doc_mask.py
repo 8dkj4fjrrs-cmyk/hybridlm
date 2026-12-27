@@ -120,8 +120,11 @@ def test_gradients_do_not_cross_the_boundary():
         logits = m(x, resets=resets)["logits"]
         logits[:, LA:].float().logsumexp(-1).sum().backward()
         ga, gb = emb.grad[:, :LA].abs().max().item(), emb.grad[:, LA:].abs().max().item()
-        # exactly 0 with a boolean mask; with C2's additive mask (-inf plus log p) the fused
-        # CPU kernel turns -inf into a large finite negative, which leaves ~1e-9
+        # exactly 0 for T (boolean mask). About 3e-9 of B's gradient elsewhere, from fp32
+        # rounding, not from a path across the boundary: C2's additive mask (-inf plus log p)
+        # becomes a large finite negative in the fused CPU kernel, and the chunked delta rule
+        # (A0, and the R layers of C2 / C3) forms decays from cumulative log-decay sums whose
+        # cross-document terms cancel only up to rounding
         assert gb > 0.0 and ga <= 1e-6 * gb, (variant, ga, gb)
 
 
