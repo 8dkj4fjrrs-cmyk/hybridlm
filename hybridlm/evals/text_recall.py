@@ -33,6 +33,26 @@ def _rand_ident(rng, parts=(2, 3)):
     return "_".join(w) + "_" + suffix
 
 
+def join_documents(ids: np.ndarray, eos_id: int, sep: list[int]) -> np.ndarray:
+    """The token stream with every eos replaced by ``sep`` (e.g. the tokens of a blank-line
+    separator). Filler taken from it never holds a document boundary, so each recall prompt
+    is one document for every model, masked (doc_mask) or not."""
+    ids = np.asarray(ids)
+    ends = np.flatnonzero(ids == eos_id)
+    parts, prev = [], 0
+    sep = np.asarray(sep, dtype=ids.dtype)
+    for e in ends:
+        parts += [ids[prev:e], sep]
+        prev = e + 1
+    parts.append(ids[prev:])
+    return np.concatenate(parts) if parts else ids
+
+
+def check_no_eos(items, eos_id: int) -> int:
+    """Number of items whose prompt or answer holds an eos token (must be 0)."""
+    return sum(eos_id in it["prompt"] or eos_id in it["answer"] for it in items)
+
+
 def _filler(rng, filler_ids: np.ndarray, n: int) -> list[int]:
     if n <= 0:
         return []
@@ -114,10 +134,37 @@ def load_items(path):
 
 
 @torch.no_grad()
-def score_item(model, item, device):
+def windowed_logits(model, inp, window: int, carry: bool = True, banks: bool = True, keep_last: int = 0):
+    """Protocol W: feed inp [1, L] in consecutive windows. Only the carried state crosses a
+    window: recurrent state and (banks=True) the PM-2 banks. No attention cache is used, so
+    attention layers see nothing from earlier windows. carry=False starts every window from
+    zero. Returns the logits [L', vocab] of the last ``keep_last`` windows (0 = all)."""
+    st = model.new_state(banks=banks)
+    keep = []
+    for s0 in range(0, inp.shape[1], window):
+        if not carry:
+            st = model.new_state(banks=banks)
+        keep.append(model(inp[:, s0:s0 + window], state=st)["logits"][0])
+        if keep_last:
+            keep = keep[-keep_last:]  # the answer lies in the last window or straddles the last two
+    return torch.cat(keep, 0)
+
+
+@torch.no_grad()
+def score_item(model, item, device, window: int = 0, carry: bool = True, banks: bool = True):
+    """Exact match and token accuracy of the answer, teacher-forced.
+
+    window > 0 (PM-1 / PM-2): the sequence is fed in consecutive windows of that many tokens,
+    as in training with document lanes. carry=True carries the state (recurrent state and,
+    with banks=True, the KV banks) from window to window; carry=False starts every window
+    from zero (the E4-c control). With window = 0 the whole sequence is one forward pass."""
     ids = torch.tensor(item["prompt"] + item["answer"], device=device)[None]
-    logits = model(ids[:, :-1])["logits"][0]
     a = len(item["answer"])
+    inp = ids[:, :-1]
+    if window and inp.shape[1] > window:
+        logits = windowed_logits(model, inp, window, carry=carry, banks=banks, keep_last=2)
+    else:
+        logits = model(inp)["logits"][0]
     pred = logits[-a:].argmax(-1)
     tgt = ids[0, -a:]
     correct = (pred == tgt).float()
@@ -132,8 +179,12 @@ GROUP_KEYS = {  # the settings each task's scores are broken down by
 }
 
 
-def score_items(model, items, max_len: int | None = None, device=None, progress=False):
-    """Returns {group: {"exact": .., "token_acc": .., "n": ..}} with groups by task and setting."""
+def score_items(model, items, max_len: int | None = None, device=None, progress=False, per_item=None, **window_kw):
+    """Returns {group: {"exact": .., "token_acc": .., "n": ..}} with groups by task and setting.
+
+    per_item: a list to append one record per scored item to: its index in ``items``, task,
+    group, cluster (the source file for identifier items, else the item itself) and scores.
+    Two models scored on the same items give paired records for the cluster bootstrap."""
     device = device or next(model.parameters()).device
     was = model.training
     model.eval()
@@ -141,8 +192,11 @@ def score_items(model, items, max_len: int | None = None, device=None, progress=
     for i, it in enumerate(items):
         if max_len and len(it["prompt"]) + len(it["answer"]) > max_len:
             continue
-        t, e = score_item(model, it, device)
+        t, e = score_item(model, it, device, **window_kw)
         key = "/".join(f"{k}={it[k]}" for k in GROUP_KEYS.get(it["task"], ()) if k in it)
+        if per_item is not None:
+            per_item.append({"i": i, "task": it["task"], "group": f"{it['task']}/{key}",
+                             "cluster": f"file{it['file']}" if "file" in it else f"item{i}", "exact": e, "token_acc": t})
         acc[f"{it['task']}/{key}"].append((t, e))
         acc[it["task"]].append((t, e))
         if progress and i % 50 == 0:

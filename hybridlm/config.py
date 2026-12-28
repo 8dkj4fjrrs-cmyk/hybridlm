@@ -68,11 +68,46 @@ class ModelConfig:
     # budget, below 0.5, so nothing was written)
     write_budget_loss: str = "hard"
 
-    # C3: attention on demand
+    # PM-2: a bounded persistent KV bank in every C2 ("S") layer. 0 = off. At the end of
+    # each window the tokens the write gate wrote enter the bank; when it is full the slot
+    # with the lowest usage (decayed attention mass) is replaced, ties to the oldest. Queries
+    # read the bank by content (keys stored before RoPE) plus a learned per-head bias and a
+    # per-head bias over log-spaced age buckets, in one softmax with the window's keys.
+    bank_size: int = 0
+    bank_scope: str = "doc"  # "doc": cleared at document starts; "repo": at repository changes; "session"
+    bank_usage_decay: float = 0.99
+    bank_age_buckets: int = 8
+    bank_store_inputs: bool = False  # also keep each entry's layer input, to measure staleness
+
+    # C3: attention on demand. Token t runs its query, attention and output projection
+    # only if r_t = sigmoid(w.x_t + b) > route_threshold. The decision uses x_t alone, so it
+    # is causal and identical in training and decoding. Keys and values are computed for
+    # every token. route_budget is the target fraction of routed tokens, enforced in
+    # training by a straight-through loss on the hard rate (not by the decision).
     route_budget: float = 0.5
-    route_hard: bool = True
+    route_hard: bool = True  # False = soft warm-up: every query runs, output scaled by r
+    route_threshold: float = 0.5
+    route_init_bias: float = 2.0  # r = 0.88 at init: every query routed until the budget loss acts
+    route_probe_frac: float = 1 / 32  # unrouted tokens also computed for router gradient (zero in forward)
+    # "auto" = FlexAttention with a block mask on CUDA, "blocked" elsewhere;
+    # "blocked" = query blocks attend only to keys up to their last position (skips work in eager);
+    # "dense" = reference: every query computed, then masked (for tests only, saves nothing)
+    route_backend: str = "auto"
+    route_pack_multiple: int = 128  # flex backend: packed query length padded to a multiple of this
+    route_block: int = 64  # query block size for the "blocked" backend
 
     aux_loss_weight: float = 0.01  # weight of the C2/C3 budget losses
+
+    # Document isolation inside a window (stage 2, every newly trained run). True: key j is
+    # visible to query i only if both belong to the same document, in every attention kind,
+    # and recurrent state and convolution inputs are reset at document starts. Documents come
+    # from doc_ids, else resets, else the eos_id tokens of input_ids (an eos token belongs to
+    # the document it ends). False is the stage-1 pilot behaviour (no boundary handling).
+    # Decoding (a cache) is one document per session and is not masked.
+    doc_mask: bool = False
+    eos_id: int | None = None
+    # masked full attention: "auto" = FlexAttention on CUDA, SDPA with a boolean mask elsewhere
+    attn_mask_backend: str = "auto"
 
     # kernels: "auto" uses flash-linear-attention on CUDA when installed
     kernel: str = "auto"
@@ -83,6 +118,10 @@ class ModelConfig:
         bad = set(self.layout) - set("RLKAWNSQ")
         if bad:
             raise ValueError(f"unknown layer types {bad} in layout")
+        if self.bank_scope not in ("doc", "repo", "session"):
+            raise ValueError(f"bank_scope must be doc, repo or session, not {self.bank_scope!r}")
+        if self.attn_mask_backend not in ("auto", "flex", "sdpa"):
+            raise ValueError(f"attn_mask_backend must be auto, flex or sdpa, not {self.attn_mask_backend!r}")
         if self.mlp_hidden is None:
             self.mlp_hidden = _round(8 * self.d_model / 3, 32)
         if self.attn_heads is None:
