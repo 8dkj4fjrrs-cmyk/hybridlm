@@ -113,9 +113,19 @@ def test_bank_file_check_passes_a_good_result(tmp_path):
 
 @pytest.mark.parametrize("bad", [dict(round_trip_equal=False), dict(within_limit=False), dict(file_bytes=4_000_001),
                                  dict(tensor_bytes=4_000_001), dict(diagnostic_bytes=1_572_864), dict(fill=[0.3]),
-                                 dict(round_trip_equal=None), dict(file_bytes=True), "missing"])
+                                 dict(round_trip_equal=None), dict(file_bytes=True), "missing",
+                                 # diagnostic_bytes must be the integer 0, not a boolean or a float
+                                 dict(diagnostic_bytes=False), dict(diagnostic_bytes=0.0), dict(diagnostic_bytes=None),
+                                 # fill: exactly two finite, strictly positive numbers
+                                 dict(fill=[0.0, 0.0]), dict(fill=[0.3, 0.0]), dict(fill=[-0.1, 0.4]),
+                                 dict(fill=[0.3, None]), dict(fill=[]), dict(fill=None), dict(fill=[0.3, 0.4, 0.5]),
+                                 dict(fill=[float("nan"), 0.4]), dict(fill=[0.3, float("inf")]),
+                                 dict(fill=[0.3, "0.4"]), dict(fill=[True, 0.4])])
 def test_bank_file_check_fails_a_bad_result(tmp_path, bad):
-    r = _bank_check(tmp_path, None if bad == "missing" else {**GOOD, **bad})
+    res = None if bad == "missing" else {**GOOD, **bad}
+    if res is not None and "fill" in bad and bad["fill"] is None:
+        del res["fill"]  # the key itself missing
+    r = _bank_check(tmp_path, res)
     assert r.returncode == 1 and "FAILED" in r.stdout, (bad, r.stdout)
 
 

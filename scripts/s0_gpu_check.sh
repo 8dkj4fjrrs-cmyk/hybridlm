@@ -295,20 +295,22 @@ EOF
   [ $rc -eq 0 ] || FAILED=1
   # validate the result, not only record it: any failed check makes S0 exit non-zero
   python - "$OUT/bank_file.json" <<'EOF' 2>&1 | tee -a "$OUT/summary.txt"
-import json, sys
+import json, math, sys
 try:
     r = json.load(open(sys.argv[1]))
 except Exception as e:
     print(f"bank file check FAILED: no readable result ({e!r})"); sys.exit(1)
 num = lambda k: isinstance(r.get(k), int) and not isinstance(r.get(k), bool)
+pos = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0
 checks = {
     "round_trip_equal is true": r.get("round_trip_equal") is True,
     "within_limit is true": r.get("within_limit") is True,
     "file_bytes <= 4,000,000": num("file_bytes") and 0 < r["file_bytes"] <= 4_000_000,
     "tensor_bytes <= 4,000,000": num("tensor_bytes") and 0 < r["tensor_bytes"] <= 4_000_000,
-    "diagnostic_bytes == 0 (inference bank only)": r.get("diagnostic_bytes") == 0,
+    "diagnostic_bytes is the integer 0 (inference bank only)": num("diagnostic_bytes") and r["diagnostic_bytes"] == 0,
     "file_bytes >= tensor_bytes": num("file_bytes") and num("tensor_bytes") and r["file_bytes"] >= r["tensor_bytes"],
-    "fill reported for both C2 layers": isinstance(r.get("fill"), list) and len(r["fill"]) == 2,
+    "fill: two finite, strictly positive numbers, one per C2 layer":
+        isinstance(r.get("fill"), list) and len(r["fill"]) == 2 and all(pos(v) for v in r["fill"]),
 }
 for k, ok in checks.items():
     print(f"bank file check {'ok' if ok else 'FAILED'}: {k}")
