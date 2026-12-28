@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "s0_gpu_check.sh"
 LAYOUTS = ["T", "B1", "B2", "C2", "C3", "A0lanes", "C2lanes", "C2bank"]
 
@@ -82,4 +84,46 @@ def test_summary_reports_masking_architecture_and_pm2_memory(tmp_path):
         assert m["counted_extra_bytes"] == 3_229_728 + 2_000_000
         assert m["bank_within_4MB"] is True
     assert "PM-2 decode memory at 16384" in r.stdout and "additional 6000000 B" in r.stdout
-    assert summ["s2_projected_usd"] is not None
+    est = summ["s2_cost_estimates"]
+    assert len(est) == 12 and sum(c["measured_config"] for c in est) == 8
+    assert {c["run"] for c in est if not c["measured_config"]} == {
+        "E0_T_lr1e-3", "E2_C2_b0.25", "E4c_A0_lanes_reset", "E5r_C2_b0.5_lanes_reset"}
+    assert all(c["proxy_note"] for c in est if not c["measured_config"])
+    assert summ["s2_total_estimate_usd"] is not None and "proxy" in summ["s2_total_note"]
+    assert "PROXY (timed at write budget 0.5)" in r.stdout
+
+
+def _bank_check(tmp_path, res):
+    f = tmp_path / "bank_file.json"
+    if res is not None:
+        f.write_text(json.dumps(res))
+    prog = tmp_path / "check.py"
+    prog.write_text(_heredoc('python - "$OUT/bank_file.json" <<\'EOF\''))
+    return subprocess.run([sys.executable, str(prog), str(f)], capture_output=True, text=True)
+
+
+GOOD = dict(file_bytes=3_236_000, tensor_bytes=3_229_728, diagnostic_bytes=0, limit_bytes=4_000_000,
+            within_limit=True, fill=[0.3, 0.4], round_trip_equal=True)
+
+
+def test_bank_file_check_passes_a_good_result(tmp_path):
+    r = _bank_check(tmp_path, GOOD)
+    assert r.returncode == 0 and "FAILED" not in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("bad", [dict(round_trip_equal=False), dict(within_limit=False), dict(file_bytes=4_000_001),
+                                 dict(tensor_bytes=4_000_001), dict(diagnostic_bytes=1_572_864), dict(fill=[0.3]),
+                                 dict(round_trip_equal=None), dict(file_bytes=True), "missing"])
+def test_bank_file_check_fails_a_bad_result(tmp_path, bad):
+    r = _bank_check(tmp_path, None if bad == "missing" else {**GOOD, **bad})
+    assert r.returncode == 1 and "FAILED" in r.stdout, (bad, r.stdout)
+
+
+def test_bank_file_failures_make_s0_exit_non_zero():
+    text = SCRIPT.read_text()
+    block = text[text.index("# ---------------------------------------------------------------- stage 6"):
+                 text.index("# ---------------------------------------------------------------- stage 7")]
+    assert '[ $rc -eq 0 ] || FAILED=1' in block.split('echo "bank file exit=$rc"')[1]
+    assert '[ "${PIPESTATUS[0]}" -eq 0 ] || FAILED=1' in block
+    assert 'no C2bank_m checkpoint" | tee -a "$OUT/summary.txt"; FAILED=1' in block
+    assert text.rstrip().endswith("exit $FAILED")

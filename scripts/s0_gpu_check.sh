@@ -290,7 +290,33 @@ res["round_trip_equal"] = all(torch.equal(loaded[i][k].cpu(), st[i][k].cpu()) fo
                               if s is not None and "bank_k" in s for k in memory.bank_keys(s, diagnostics=False))
 json.dump(res, open(sys.argv[3], "w"), indent=1); print(res)
 EOF
-  echo "bank file exit=$?" | tee -a "$OUT/summary.txt"
+  rc=$?
+  echo "bank file exit=$rc" | tee -a "$OUT/summary.txt"
+  [ $rc -eq 0 ] || FAILED=1
+  # validate the result, not only record it: any failed check makes S0 exit non-zero
+  python - "$OUT/bank_file.json" <<'EOF' 2>&1 | tee -a "$OUT/summary.txt"
+import json, sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception as e:
+    print(f"bank file check FAILED: no readable result ({e!r})"); sys.exit(1)
+num = lambda k: isinstance(r.get(k), int) and not isinstance(r.get(k), bool)
+checks = {
+    "round_trip_equal is true": r.get("round_trip_equal") is True,
+    "within_limit is true": r.get("within_limit") is True,
+    "file_bytes <= 4,000,000": num("file_bytes") and 0 < r["file_bytes"] <= 4_000_000,
+    "tensor_bytes <= 4,000,000": num("tensor_bytes") and 0 < r["tensor_bytes"] <= 4_000_000,
+    "diagnostic_bytes == 0 (inference bank only)": r.get("diagnostic_bytes") == 0,
+    "file_bytes >= tensor_bytes": num("file_bytes") and num("tensor_bytes") and r["file_bytes"] >= r["tensor_bytes"],
+    "fill reported for both C2 layers": isinstance(r.get("fill"), list) and len(r["fill"]) == 2,
+}
+for k, ok in checks.items():
+    print(f"bank file check {'ok' if ok else 'FAILED'}: {k}")
+sys.exit(0 if all(checks.values()) else 1)
+EOF
+  [ "${PIPESTATUS[0]}" -eq 0 ] || FAILED=1
+else
+  echo "bank file check FAILED: no C2bank_m checkpoint" | tee -a "$OUT/summary.txt"; FAILED=1
 fi
 end
 
@@ -385,10 +411,32 @@ extra = {}
 for f in ("boundaries.json", "bank_file.json", "decode_C2lanes_m.json", "decode_C2bank_m.json", "c3_flex.json", "c3_blocked.json"):
     if (out / f).exists():
         extra[f] = json.loads((out / f).read_text())
-s2_runs = ["T_m", "T_m", "B1_m", "B2_m", "C2_m", "C2_m", "C3_m", "A0lanes_m", "A0lanes_m", "C2lanes_m", "C2lanes_m", "C2bank_m"]
-proj = [rows.get(n, {}).get("projected_run_usd") for n in s2_runs]
+# S2 cost: each of the 12 runs is costed from the timing run of its layout. Eight are timed
+# with exactly their own configuration; four are PROXIES, timed with a related configuration
+# (another learning rate, write budget or carry setting): estimates, not measurements.
+s2_runs = [  # (S2 run, timing run used, timed with its own configuration?, difference if not)
+    ("E0_T_lr1e-3", "T_m", False, "timed at lr 3e-3"),
+    ("E0_T_lr3e-3", "T_m", True, ""),
+    ("B1_masked", "B1_m", True, ""),
+    ("B2_masked", "B2_m", True, ""),
+    ("E1_C2_b0.5", "C2_m", True, ""),
+    ("E2_C2_b0.25", "C2_m", False, "timed at write budget 0.5"),
+    ("E3_C3_r0.5", "C3_m", True, ""),
+    ("E4c_A0_lanes_reset", "A0lanes_m", False, "timed with carried state"),
+    ("E4_A0_lanes_carry", "A0lanes_m", True, ""),
+    ("E5r_C2_b0.5_lanes_reset", "C2lanes_m", False, "timed with carried state"),
+    ("E5c_C2_b0.5_lanes", "C2lanes_m", True, ""),
+    ("E5_C2_b0.5_bank1024", "C2bank_m", True, ""),
+]
+s2_cost = [dict(run=r, timing=t, measured_config=m, proxy_note=note or None,
+                estimate_usd=rows.get(t, {}).get("projected_run_usd")) for r, t, m, note in s2_runs]
+vals = [c["estimate_usd"] for c in s2_cost]
+measured = [c["estimate_usd"] for c in s2_cost if c["measured_config"]]
 summary = dict(timing=rows, masking_cost=mask_cost, architecture_cost=arch_cost, pm2_inference_memory=pm2_memory,
-               s2_projected_usd=None if None in proj else round(sum(proj), 2), extra=extra)
+               s2_cost_estimates=s2_cost,
+               s2_total_estimate_usd=None if None in vals else round(sum(vals), 2),
+               s2_total_note="estimate: 4 of the 12 runs are costed from a proxy timing run (see s2_cost_estimates)",
+               s2_own_config_usd=None if None in measured else round(sum(measured), 2), extra=extra)
 (out / "summary.json").write_text(json.dumps(summary, indent=1))
 for n, r in rows.items():
     print(n, {k: r.get(k) for k in ("tok_per_s", "projected_run_usd", "peak_alloc_GiB", "recompiles", "exit")})
@@ -400,7 +448,11 @@ for ctx, r in pm2_memory.items():
           f"commit buffer {b.get('commit_buffer_bytes')} B, KV {b.get('kv_bytes')} B vs {r['E5c_C2lanes'].get('kv_bytes')} B, "
           f"counted extra {r.get('counted_extra_bytes')} B, peak incremental {b.get('peak_incremental_bytes')} B vs "
           f"{r['E5c_C2lanes'].get('peak_incremental_bytes')} B: additional {r.get('additional_peak_incremental_bytes')} B")
-print("S2 projected USD (12 runs incl. evaluation):", summary["s2_projected_usd"])
+for c in s2_cost:
+    tag = "timed with its own configuration" if c["measured_config"] else f"PROXY ({c['proxy_note']})"
+    print(f"S2 {c['run']}: ${c['estimate_usd']} from {c['timing']}, {tag}")
+print("S2 total estimate USD (12 runs incl. evaluation; 4 proxies):", summary["s2_total_estimate_usd"],
+      "| the 8 runs timed with their own configuration:", summary["s2_own_config_usd"])
 EOF
 end
 
